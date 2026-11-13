@@ -14,6 +14,7 @@ import { useFundStore } from '@/stores/fund'
 import { useHoldingStore } from '@/stores/holding'
 import { useAITrackingStore } from '@/stores/aiTracking'
 import { fetchMarketIndicesFast, fetchGlobalIndices, type MarketIndexSimple, type GlobalIndex, fetchTopHoldings, type HoldingStock, fetchIntradayData, type IntradayPoint, fetchFundAccurateData, fetchNetValueHistoryFast, fetchSimpleKLineData } from '@/api/fundFast'
+import { fetchUsSectorOverview, type UsSectorOverview, type UsSectorData } from '@/api/usSector'
 import { fetchFinanceNews, type NewsItem, getTradingSession, type TradingSession } from '@/api/tiantianApi'
 import { showConfirmDialog, showToast, showLoadingToast, closeToast } from 'vant'
 import { addStarredFund, removeStarredFund, isStarredFund, getStarredFunds, starMetaFromFund, getPanoramaAccountCash } from '@/utils/storage'
@@ -991,6 +992,22 @@ const tradingStatus = computed(() => {
 const globalIndices = ref<GlobalIndex[]>([])
 const showGlobalIndices = ref(false)
 
+// [WHAT] 北美产业板块（移动端首页展示，数据复用 usSector）
+const usSectorOverview = ref<UsSectorOverview | null>(null)
+const usSectorDetailModal = ref<{ open: boolean; sector: UsSectorData | null }>({ open: false, sector: null })
+
+function openUsSectorDetail(sector: UsSectorData) {
+  usSectorDetailModal.value = { open: true, sector }
+}
+
+async function loadUsSector() {
+  try {
+    usSectorOverview.value = await fetchUsSectorOverview()
+  } catch {
+    // 静默失败
+  }
+}
+
 // [WHAT] 长按操作横条状态
 const showFundActionBar = ref(false)
 const selectedFundForAction = ref<any>(null)
@@ -1263,14 +1280,15 @@ const mobileAccountMeta: Record<string, { label: string; icon: string }> = {
   JD: { label: '京东', icon: jdIcon }
 }
 
-// [WHAT] 按账户归集基金，并强制降序展示（升序/降序按钮已隐藏，默认即降序）
+// [WHAT] 按账户归集基金，按「累计收益」(addedGain) 从高到低排序
+// [WHY] 用户要求改为按累计收益降序，原来按当天估值(todayChange)排
 function buildMobileAccountFunds(source: string) {
   const funds = holdingStore.holdings.filter(f => f.source === source)
   const totalValue = funds.reduce((t, f) => t + (f.currentValue || 0) * (f.shares || 0), 0)
   return [...funds].sort((a, b) => {
-    const ca = parseFloat(a.todayChange || '0')
-    const cb = parseFloat(b.todayChange || '0')
-    return cb - ca
+    const ga = typeof a.addedGain === 'number' ? a.addedGain : -Infinity
+    const gb = typeof b.addedGain === 'number' ? b.addedGain : -Infinity
+    return gb - ga
   }).map(f => {
     const marketValue = (f.currentValue || 0) * (f.shares || 0)
     return {
@@ -1320,6 +1338,9 @@ const mobileAccountSections = computed(() =>
     const qdPct = stats.marketValue > 0 ? (qdMv / stats.marketValue) * 100 : 0
     const dailyRate = getAccountDailyRateMap()[key] || 0
     const daysRemaining = dailyRate > 0 ? Math.floor(cash / dailyRate) : Infinity
+    // [WHAT] 账户持仓收益率（真ROI）：总盈亏 / 总成本，总成本 = Σ(份额 × 买入净值)
+    const totalCost = funds.reduce((t: number, f: any) => t + (f.shares || 0) * (f.buyNetValue || 0), 0)
+    const holdingReturnRate = totalCost > 0 ? ((stats.marketValue - totalCost) / totalCost) * 100 : 0
     return {
       key,
       label: mobileAccountMeta[key].label,
@@ -1329,6 +1350,7 @@ const mobileAccountSections = computed(() =>
       cash,
       totalPosition,
       posPct,
+      holdingReturnRate,
       dca: { qdPct, dailyRate, daysRemaining }
     }
   }).filter(Boolean) as any[]
@@ -1339,7 +1361,9 @@ const mobileObserveSection = computed(() => {
   const funds = observeHoldings.value
   if (funds.length === 0) return null
   const stats = calcMobileAccountStats(funds)
-  return { label: '量化观察', icon: eyeIcon, funds, stats }
+  const totalCost = funds.reduce((t: number, f: any) => t + (f.shares || 0) * (f.buyNetValue || 0), 0)
+  const holdingReturnRate = totalCost > 0 ? ((stats.marketValue - totalCost) / totalCost) * 100 : 0
+  return { label: '量化观察', icon: eyeIcon, funds, stats, holdingReturnRate }
 })
 
 // [WHAT] 手机首页第二行：支付宝/腾讯/京东 三个账户的总市值（与全景大屏「总市值」同口径，不含量化观察/other）。
@@ -1482,6 +1506,7 @@ onMounted(async () => {
   holdingStore.initHoldings()
   loadIndices()
   loadGlobalIndices()
+  loadUsSector()
   updateTradingSession()
   tradingSessionInterval = window.setInterval(updateTradingSession, 1000)
 })
@@ -1524,7 +1549,8 @@ async function refreshData() {
     // 刷新全球主要指数
     await Promise.all([
       loadIndices(),
-      loadGlobalIndices()
+      loadGlobalIndices(),
+      loadUsSector()
     ])
     
     // 刷新持仓趋势中的基金数据
@@ -1604,6 +1630,7 @@ async function onRefresh() {
     holdingStore.refreshEstimates(),
     loadIndices(),
     loadGlobalIndices(),
+    loadUsSector(),
     loadNews()
   ])
   // [WHAT] 下拉刷新同样执行「今天到期」的定投（云端协调，与电脑端去重）。
@@ -1759,11 +1786,11 @@ function handleNameClick(code: string, name: string) {
             <span class="m-update-text">{{ globalUpdateProgress.text }}</span>
           </span>
           <span class="m-bar-mv" :class="isWeekend ? 'closed' : (totalTodayProfit >= 0 ? 'up' : 'down')" :title="`支付宝/腾讯/京东 总市值 ${fmtMoney(threeAccountMarketValue)}`">{{ fmtMoney(threeAccountMarketValue) }}</span>
+          <span class="m-bar-profit" v-if="!(globalUpdateProgress.cls === 'updating' && globalUpdateProgress.bar)" :class="isWeekend ? 'closed' : (totalTodayProfit >= 0 ? 'up' : 'down')">
+            {{ isWeekend ? '' : (totalTodayProfit >= 0 ? '+' : '') + Math.round(totalTodayProfit) }}
+          </span>
           <span class="m-bar-profit m-bar-pct" :class="isWeekend ? 'closed' : (totalTodayProfitPercent >= 0 ? 'up' : 'down')">
             {{ isWeekend ? '休市' : ((totalTodayProfitPercent >= 0 ? '+' : '') + totalTodayProfitPercent.toFixed(2) + '%') }}
-          </span>
-          <span class="m-bar-profit" v-if="!(globalUpdateProgress.cls === 'updating' && globalUpdateProgress.bar)" :class="isWeekend ? 'closed' : (totalTodayProfit >= 0 ? 'up' : 'down')">
-            {{ isWeekend ? '' : '盈亏' + (totalTodayProfit >= 0 ? '+' : '') + Math.round(totalTodayProfit) }}
           </span>
           <span
             class="mobile-star-entry"
@@ -1962,44 +1989,56 @@ function handleNameClick(code: string, name: string) {
                   <div
                     v-if="acc.totalPosition > 0"
                     class="m-account-position"
-                    :title="`持仓占比 ${fmtPctValue(acc.posPct)} · 市值 ${fmtMoney(acc.stats.marketValue)} / 总仓位 ${fmtMoney(acc.totalPosition)}（含现金 ${fmtMoney(acc.cash)}）`"
+                    :title="`持仓占比 ${Math.round(acc.posPct)}% · 市值 ${fmtMoney(acc.stats.marketValue)} / 总仓位 ${fmtMoney(acc.totalPosition)}（含现金 ${fmtMoney(acc.cash)}）`"
                   >
                     <div class="m-pos-track">
                       <div class="m-pos-fill" :style="{ width: acc.posPct + '%' }"></div>
                     </div>
-                    <span class="m-pos-label">{{ fmtPctValue(acc.posPct) }}</span>
+                    <span class="m-pos-label">{{ Math.round(acc.posPct) + '%' }}</span>
                   </div>
                   <span v-else class="m-account-position-empty">—</span>
-                </div>
-                <div class="m-account-dca-row">
-                  <span class="m-dca-item">
+                  <!-- QD占比：移到第一行，与现金/持仓占比进度条同为蓝色调 -->
+                  <span class="m-dca-item m-qd-tag" :title="`QDII 占比 ${fmtRatio(acc.dca.qdPct)}`">
                     <span class="m-dca-label">QD</span>
                     <span class="m-dca-value">{{ fmtRatio(acc.dca.qdPct) }}</span>
                   </span>
-                  <span class="m-dca-sep">·</span>
-                  <span class="m-dca-item">
-                    <span class="m-dca-label">定投</span>
-                    <span class="m-dca-value">{{ Math.round(acc.dca.dailyRate) }}/天</span>
-                  </span>
-                  <span class="m-dca-sep">·</span>
-                  <span class="m-dca-item">
-                    <span class="m-dca-label">可投</span>
-                    <span class="m-dca-value">{{ acc.dca.daysRemaining === Infinity ? '∞' : acc.dca.daysRemaining }}天</span>
-                  </span>
+                </div>
+                <div class="m-account-dca-row">
+                  <!-- 定投 + 可投 作为整体，点击跳转手机版定投页 -->
+                  <div class="m-dca-group" @click="router.push('/m/dca')" title="查看定投计划">
+                    <span class="m-dca-item">
+                      <span class="m-dca-label">定投</span>
+                      <span class="m-dca-value">{{ Math.round(acc.dca.dailyRate) }}/天</span>
+                    </span>
+                    <span class="m-dca-sep">·</span>
+                    <span class="m-dca-item">
+                      <span class="m-dca-label">可投</span>
+                      <span class="m-dca-value">{{ acc.dca.daysRemaining === Infinity ? '∞' : acc.dca.daysRemaining }}天</span>
+                    </span>
+                  </div>
                   <span class="m-dca-sep">·</span>
                   <span class="m-dca-item">
                     <span class="m-dca-value m-dca-profit" :class="acc.stats.todayProfit >= 0 ? 'up' : 'down'">
                       {{ acc.stats.todayProfit >= 0 ? '+' : '-' }}{{ fmtMoney(Math.abs(acc.stats.todayProfit)) }}
                     </span>
                   </span>
+                  <span class="m-dca-sep">·</span>
+                  <span class="m-dca-item">
+                    <span class="m-dca-value m-dca-pl" :class="acc.stats.profitPercent >= 0 ? 'up' : 'down'">
+                      {{ (acc.stats.profitPercent >= 0 ? '+' : '') + acc.stats.profitPercent.toFixed(2) + '%' }}
+                    </span>
+                  </span>
                 </div>
               </div>
-              <!-- 市值：单拉到最右侧，与两行同高、垂直居中，背景色随当日涨跌（涨红/跌绿，中国配色） -->
+              <!-- 市值：单拉到最右侧，与两行同高、垂直居中；上行=总市值(随当日涨跌配色)，下行=账户持仓收益率(单独配色)；两行整体居中 -->
               <div
                 class="m-account-mv-card"
                 :class="acc.stats.profitPercent >= 0 ? 'up' : 'down'"
-                :title="`今日盈亏 ${fmtMoney(acc.stats.todayProfit)}（${fmtPctValue(acc.stats.profitPercent)}）`"
-              >{{ fmtMoney(acc.stats.marketValue) }}</div>
+                :title="`今日盈亏 ${fmtMoney(acc.stats.todayProfit)}（${fmtPctValue(acc.stats.profitPercent)}）· 持仓收益率 ${fmtPctValue(acc.holdingReturnRate)}`"
+              >
+                <span class="m-mv-amount">{{ fmtMoney(acc.stats.marketValue) }}</span>
+                <span class="m-mv-rate" :class="acc.holdingReturnRate >= 0 ? 'up' : 'down'">{{ (acc.holdingReturnRate >= 0 ? '+' : '') + acc.holdingReturnRate.toFixed(2) + '%' }}</span>
+              </div>
             </div>
             <div class="index-grid">
               <FundGridItem
@@ -2031,8 +2070,11 @@ function handleNameClick(code: string, name: string) {
             <div
               class="m-account-mv-card"
               :class="mobileObserveSection.stats.profitPercent >= 0 ? 'up' : 'down'"
-              :title="`今日盈亏 ${fmtMoney(mobileObserveSection.stats.todayProfit)}（${fmtPctValue(mobileObserveSection.stats.profitPercent)}）`"
-            >{{ fmtMoney(mobileObserveSection.stats.marketValue) }}</div>
+              :title="`今日盈亏 ${fmtMoney(mobileObserveSection.stats.todayProfit)}（${fmtPctValue(mobileObserveSection.stats.profitPercent)}）· 持仓收益率 ${fmtPctValue(mobileObserveSection.holdingReturnRate)}`"
+            >
+              <span class="m-mv-amount">{{ fmtMoney(mobileObserveSection.stats.marketValue) }}</span>
+              <span class="m-mv-rate" :class="mobileObserveSection.holdingReturnRate >= 0 ? 'up' : 'down'">{{ (mobileObserveSection.holdingReturnRate >= 0 ? '+' : '') + mobileObserveSection.holdingReturnRate.toFixed(2) + '%' }}</span>
+            </div>
           </div>
           <div class="index-grid">
             <FundGridItem
@@ -2052,6 +2094,34 @@ function handleNameClick(code: string, name: string) {
         </div>
         </div><!-- /.home-holdings-mobile -->
       </div>
+            <!-- 北美产业（移动端首页，框架同全球主要指数，内部样式参考全景大屏北美产业） -->
+      <div class="us-sector-overview mobile-only" v-if="usSectorOverview && usSectorOverview.sectors.length > 0">
+        <div class="overview-title">
+          <div class="title-left">
+            <span class="live-dot"></span>
+            <span>🌎 北美产业</span>
+            <span class="us-sector-update" v-if="usSectorOverview.updateTime">{{ usSectorOverview.updateTime }}</span>
+          </div>
+        </div>
+        <div class="us-sector-grid">
+          <div
+            v-for="sector in usSectorOverview.sectors"
+            :key="sector.key"
+            class="us-sector-item"
+            @click="openUsSectorDetail(sector)"
+          >
+            <div class="us-sector-item-name">
+              <span class="us-sector-item-icon" :style="{ color: sector.color }">{{ sector.icon }}</span>
+              {{ sector.name }}
+            </div>
+            <div
+              class="us-sector-item-change"
+              :class="sector.changePercent >= 0 ? 'up' : 'down'"
+            >{{ sector.changePercent >= 0 ? '+' : '' }}{{ sector.changePercent.toFixed(2) }}%</div>
+          </div>
+        </div>
+      </div>
+
             <!-- 大盘指数概览 - 交易终端风格 -->
       <div class="market-overview" v-if="combinedIndices.length > 0">
         <div class="overview-title">
@@ -2315,6 +2385,44 @@ function handleNameClick(code: string, name: string) {
           <van-loading size="24px">加载中...</van-loading>
         </div>
         <button class="top-holdings-close-btn" @click="topHoldingsModal.open = false">关闭</button>
+      </div>
+    </van-popup>
+
+    <!-- 北美产业板块详情弹窗（样式参考前10大重仓股弹窗） -->
+    <van-popup
+      v-model:show="usSectorDetailModal.open"
+      position="center"
+      round
+      :style="{ width: '88%', maxWidth: '420px', background: 'var(--bg-secondary)' }"
+    >
+      <div class="us-sector-detail" v-if="usSectorDetailModal.sector">
+        <div class="us-sd-header">
+          <span class="us-sd-icon" :style="{ color: usSectorDetailModal.sector.color }">{{ usSectorDetailModal.sector.icon }}</span>
+          <span class="us-sd-name">{{ usSectorDetailModal.sector.name }}</span>
+          <span
+            class="us-sd-change"
+            :class="usSectorDetailModal.sector.changePercent >= 0 ? 'up' : 'down'"
+          >{{ usSectorDetailModal.sector.changePercent >= 0 ? '+' : '' }}{{ usSectorDetailModal.sector.changePercent.toFixed(2) }}%</span>
+        </div>
+        <div class="us-sd-sub">板块平均涨跌幅 · 共 {{ usSectorDetailModal.sector.quotes.length }} 只代表标的</div>
+        <div class="us-sd-grid">
+          <div
+            v-for="quote in [...usSectorDetailModal.sector.quotes].sort((a, b) => b.changePercent - a.changePercent)"
+            :key="quote.code"
+            class="us-sd-card"
+          >
+            <span class="us-sdc-name">{{ quote.name }}</span>
+            <div class="us-sdc-bottom">
+              <span class="us-sdc-code">{{ quote.code }}</span>
+              <span
+                class="us-sdc-change"
+                :class="quote.changePercent >= 0 ? 'up' : 'down'"
+              >{{ quote.changePercent >= 0 ? '+' : '' }}{{ quote.changePercent.toFixed(2) }}%</span>
+            </div>
+          </div>
+          <div v-if="usSectorDetailModal.sector.quotes.length === 0" class="us-sd-empty">该板块暂无代表标的行情</div>
+        </div>
+        <button class="us-sd-close" @click="usSectorDetailModal.open = false">关闭</button>
       </div>
     </van-popup>
 
@@ -2927,12 +3035,13 @@ function handleNameClick(code: string, name: string) {
   font-weight: 600;
   padding: 2px 8px;
   border-radius: 6px;
+  margin-left: 10px;   /* [WHAT] 总市值 → 盈亏金额 间距（与总市值左侧同节奏） */
 }
 .m-bar-profit.up { background: rgba(239, 68, 68, 0.14); color: #f87171; }   /* 浅红底：涨（与市值卡同配色） */
 .m-bar-profit.down { background: rgba(34, 197, 94, 0.16); color: #4ade80; } /* 浅绿底：跌（与市值卡同配色） */
 .m-bar-profit.closed { color: #999; }
-/* [WHAT] 涨跌幅%：左侧保留 10px 间距（总市值 与 涨跌幅 之间仍分隔）；盈亏 不再留左间距 */
-.m-bar-pct { margin-left: 10px; }
+/* [WHAT] 涨跌幅%：左侧 5px 间距（与「盈亏金额」分隔）；margin-left 覆写 .m-bar-profit 的 10px */
+.m-bar-pct { margin-left: 5px; }
 /* [WHAT] 手机首页第二行：涨跌幅左侧的「三账户总市值」小卡（随当日涨跌涨红跌绿，与每个账户市值卡同配色；不写「总市值」三字） */
 .m-bar-mv {
   font-family: 'SF Mono', Consolas, monospace;
@@ -3017,15 +3126,16 @@ function handleNameClick(code: string, name: string) {
   font-size: 11px;
   line-height: 1;
 }
-/* [WHAT] 市值卡：拉到最右、与两行同高、垂直居中，背景随当日涨跌（涨红/跌绿，中国配色） */
+/* [WHAT] 市值卡：拉到最右、与两行同高；总市值垂直居中(突出)，账户持仓收益率贴底、弱化 */
 .m-account-mv-card {
   flex: 0 0 auto;
   align-self: stretch;
+  position: relative;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: center;
   min-width: 72px;
-  padding: 0 10px;
+  padding: 10px 10px;
   border-radius: 8px;
   font-family: 'SF Mono', Consolas, monospace;
   font-size: 15px;
@@ -3033,6 +3143,27 @@ function handleNameClick(code: string, name: string) {
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
+/* 总市值：沿用卡片当日涨跌配色（涨红/跌绿），字号略放大以突出 */
+.m-mv-amount {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+}
+/* 账户持仓收益率：贴底、字体极小仅可见，单独配色（正=红 负=绿，中国配色） */
+.m-mv-rate {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  text-align: center;
+  font-size: 8px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.m-mv-rate.up { color: #f87171; }   /* 正(盈利)：红 */
+.m-mv-rate.down { color: #4ade80; } /* 负(亏损)：绿 */
 .m-account-mv-card.up { background: rgba(239, 68, 68, 0.14); color: #f87171; }   /* 浅红：涨 */
 .m-account-mv-card.down { background: rgba(34, 197, 94, 0.16); color: #4ade80; } /* 浅绿：跌 */
 /* 其余信息（数量 + 占比 + QD/定投/可投）占满右侧，内部两行 */
@@ -3046,7 +3177,7 @@ function handleNameClick(code: string, name: string) {
 .m-account-meta-top {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   flex-wrap: nowrap;
   overflow: hidden;
 }
@@ -3064,8 +3195,8 @@ function handleNameClick(code: string, name: string) {
 }
 .m-pos-track {
   position: relative;
-  width: 64px;
-  height: 8px;
+  width: 44px;
+  height: 4px;
   border-radius: 999px;
   background: var(--bg-tertiary, rgba(99, 102, 241, 0.10));
   overflow: hidden;
@@ -3087,7 +3218,7 @@ function handleNameClick(code: string, name: string) {
   font-weight: 700;
   font-family: 'SF Mono', Consolas, monospace;
   color: var(--primary-color, #6366f1);
-  min-width: 34px;
+  min-width: 30px;
   text-align: left;
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
@@ -3097,6 +3228,36 @@ function handleNameClick(code: string, name: string) {
   color: var(--text-muted);
   flex-shrink: 0;
 }
+/* [WHAT] QD占比标签：与现金余额/持仓占比进度条同为蓝色调，保持视觉一致 */
+.m-qd-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 4px;
+  font-size: 9px;
+  font-weight: 500;
+  font-family: 'SF Mono', Consolas, monospace;
+  color: #ffffff;
+  background-color: #9333ea;
+  border-radius: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.m-qd-tag .m-dca-label,
+.m-qd-tag .m-dca-value { color: #ffffff; }
+/* [WHAT] 第二行「定投·可投」整体可点击：跳转手机版定投页 */
+.m-dca-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+.m-dca-group:active { opacity: 0.6; }
+/* [WHAT] 第二行新增「盈利比例」：账户当日盈亏百分比，涨红/跌绿 */
+.m-dca-pl.up { color: var(--color-up); }
+.m-dca-pl.down { color: var(--color-down); }
 
 /* [WHAT] 账户头部第二行：QD占比 / 每日定投额 / 可投天数（与全景大屏 QD定投概览同口径） */
 .m-account-dca-row {
@@ -4595,6 +4756,20 @@ function handleNameClick(code: string, name: string) {
     padding-top: 6px;
   }
 
+  /* 移动端：北美产业紧凑间距，与全球主要指数保持一致 */
+  .mobile-only.us-sector-overview {
+    padding: 12px 2px;
+    margin: 12px 4px;
+  }
+  .mobile-only .us-sector-grid {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    margin-top: 8px;
+  }
+  .mobile-only .us-sector-item {
+    padding: 6px 2px;
+  }
+
   .overview-title {
     margin-bottom: 2px;
   }
@@ -5258,6 +5433,218 @@ function handleNameClick(code: string, name: string) {
   display: flex;
   justify-content: center;
   padding: 30px 0;
+}
+
+/* ========== 北美产业（移动端首页） ========== */
+.us-sector-overview {
+  display: block;
+  padding: 16px;
+  background: var(--bg-secondary);
+  margin: 12px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-color);
+  position: relative;
+  overflow: hidden;
+}
+
+.us-sector-update {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  margin-left: 4px;
+}
+
+.us-sector-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.us-sector-item {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  padding: 8px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  text-align: center;
+  min-width: 0;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.us-sector-item:active {
+  transform: scale(0.97);
+}
+
+.us-sector-item-name {
+  font-size: 10px;
+  color: var(--text-primary);
+  line-height: 1.1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.us-sector-item-icon {
+  font-size: 11px;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.us-sector-item-change {
+  font-size: 12px;
+  font-weight: 700;
+  font-family: var(--font-number);
+  line-height: 1;
+}
+
+.us-sector-item-change.up {
+  color: var(--color-up);
+}
+
+.us-sector-item-change.down {
+  color: var(--color-down);
+}
+
+/* ========== 北美产业板块详情弹窗（样式参考前10大重仓股） ========== */
+.us-sector-detail {
+  padding: 20px;
+}
+
+.us-sd-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.us-sd-icon {
+  font-size: 20px;
+}
+
+.us-sd-name {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.us-sd-change {
+  font-size: 18px;
+  font-weight: 700;
+  font-family: var(--font-number);
+  margin-left: auto;
+}
+
+.us-sd-change.up {
+  color: var(--color-up);
+}
+
+.us-sd-change.down {
+  color: var(--color-down);
+}
+
+.us-sd-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 16px;
+}
+
+.us-sd-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  max-height: 55vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.us-sd-card {
+  background: var(--bg-primary);
+  border-radius: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.us-sdc-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.3;
+}
+
+.us-sdc-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.us-sdc-code {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: var(--font-number);
+}
+
+.us-sdc-change {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+.us-sdc-change.up {
+  color: var(--color-up);
+  background: rgba(255, 107, 107, 0.12);
+}
+
+.us-sdc-change.down {
+  color: var(--color-down);
+  background: rgba(81, 207, 102, 0.12);
+}
+
+.us-sd-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 30px 0;
+  color: #999;
+  font-size: 14px;
+}
+
+.us-sd-close {
+  width: 100%;
+  height: 40px;
+  margin-top: 16px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #0ea5e9, #22d3ee);
+  color: #05263b;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.2s;
+}
+
+.us-sd-close:hover {
+  opacity: 0.9;
+}
+
+.us-sd-close:active {
+  opacity: 0.8;
 }
 
 /* ========== 当日分时估值弹窗 ========== */

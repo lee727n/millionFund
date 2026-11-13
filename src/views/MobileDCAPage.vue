@@ -690,7 +690,7 @@ onUnmounted(() => {
 
 .mp-mid {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 10px;
   margin-top: 10px;
   flex-wrap: wrap;
@@ -698,14 +698,15 @@ onUnmounted(() => {
 .mp-amt {
   font-size: 15px;
   font-weight: 700;
+  line-height: 1;
   color: var(--primary-color);
   background: none;
   border: none;
   padding: 0;
   cursor: pointer;
 }
-.mp-amt small { font-size: 11px; font-weight: 400; color: var(--text-secondary); margin-left: 2px; }
-.mp-freq, .mp-next { font-size: 12px; color: var(--text-secondary); }
+.mp-amt small { font-size: 11px; font-weight: 400; color: var(--text-secondary); margin-left: 2px; line-height: 1; }
+.mp-freq, .mp-next { font-size: 12px; line-height: 1; color: var(--text-secondary); }
 
 .mp-bottom {
   display: flex;

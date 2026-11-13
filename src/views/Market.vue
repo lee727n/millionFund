@@ -205,6 +205,10 @@ onMounted(() => {
       <div class="section">
         <div class="section-header">
           <span class="section-title">板块总览</span>
+          <span class="us-sector-entry" @click="router.push('/us-sector')">
+            北美产业
+            <van-icon name="arrow" size="12" />
+          </span>
         </div>
         
         <div class="sector-list" v-if="!sectorsLoading">
@@ -324,6 +328,19 @@ onMounted(() => {
 .update-time {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.us-sector-entry {
+  font-size: 13px;
+  color: var(--color-secondary);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.us-sector-entry:active {
+  opacity: 0.7;
 }
 
 /* ========== 涨跌分布图 ========== */

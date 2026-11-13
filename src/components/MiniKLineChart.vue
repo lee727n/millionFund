@@ -161,6 +161,54 @@ const clickedPoint = ref<{ x: number; y: number; data: any } | null>(null)
 // ========== 自动刷新定时器 ==========
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
+// ========== 快照（避免重启 / 重进页面时白底 + 「加载中」闪烁）==========
+// [WHY] 手机版星标K线每次进页面先白底 + 「加载中」，很突兀。
+// [WHAT] 每次 drawChart 成功渲染后，把 canvas 截一张 JPEG 存 localStorage；
+//        下次挂载先同步读出这张图当占位（不显示「加载中」），再正常加载、加载完覆盖并更新快照。
+// [WHY] key 用 `skp_snapshot_` 中性前缀，命中不了 storage.ts 的 CACHE_PREFIXES
+//        (fund_/api_/market_/estimate_)，版本清理不会误删；且按 code + period + 主题 区分，
+//        深/浅色快照互不打扰。
+const SKP_SNAPSHOT_PREFIX = 'skp_snapshot_'
+
+function snapshotStorageKey(): string {
+  const scheme = props.colorScheme === 'dark' ? 'dark' : (themeStore?.actualTheme || 'dark')
+  const period = props.period || DEFAULT_PERIOD
+  return `${SKP_SNAPSHOT_PREFIX}${props.fundCode}_${period}_${scheme}`
+}
+
+const snapshot = ref<string | null>(readSnapshot())
+
+function readSnapshot(): string | null {
+  try {
+    return localStorage.getItem(snapshotStorageKey()) || null
+  } catch {
+    return null
+  }
+}
+
+// [WHAT] 截图后置 400ms 再落盘，避免 resize / 多次重绘时高频写 localStorage
+let captureTimer: number | null = null
+function scheduleSnapshotCapture() {
+  if (captureTimer) clearTimeout(captureTimer)
+  captureTimer = window.setTimeout(() => {
+    captureTimer = null
+    doSnapshotCapture()
+  }, 400)
+}
+function doSnapshotCapture() {
+  const canvas = canvasRef.value
+  if (!canvas) return
+  try {
+    const url = canvas.toDataURL('image/jpeg', 0.6)
+    // [EDGE] 某些低端机 toDataURL 可能返回超长串 / 异常；放弃以免写爆 localStorage
+    if (!url || url.length > 250000) return
+    localStorage.setItem(snapshotStorageKey(), url)
+    snapshot.value = url
+  } catch {
+    // 隐私模式 / 配额超限：忽略，下次再试
+  }
+}
+
 // ========== 工具函数 ==========
 
 /** [WHAT] 悬浮按钮的高度（StarKLinePanel 的 .skp-ctrl-btn 22px + 2px 外边距），用于判断 Y 轴顶部刻度是否被压住 */
@@ -934,6 +982,13 @@ function drawChart() {
     ctx.fillText('多', lx + lw, ly - 2)
   }
 
+  // ========== 渲染成功后截图存档（避免白屏 + 加载中）==========
+  // [WHY] 仅在「数据已画出」(filtered>=2，已绕过上方 early-return) 后调用；
+  //       点中交易点的 tooltip 不计入快照，保持快照干净。
+  if (!clickedPoint.value) {
+    scheduleSnapshotCapture()
+  }
+
   // ========== 点击提示框 ==========
   if (clickedPoint.value) {
     const cp = clickedPoint.value
@@ -1085,6 +1140,13 @@ watch(
   () => { nextTick(drawChart) }
 )
 
+// [WHAT] fundCode / period / 主题 变化时，快照 key 跟着变：读出对应快照当占位，
+//        没有则退回「加载中」，不会把旧 code / 旧主题 的快照错配当前图
+watch(
+  [() => props.fundCode, () => props.period, () => props.colorScheme, () => themeStore?.actualTheme],
+  () => { snapshot.value = readSnapshot() }
+)
+
 // ResizeObserver 自适应
 let ro: ResizeObserver | null = null
 onMounted(() => {
@@ -1098,6 +1160,10 @@ onUnmounted(() => {
   if (retryTimer) {
     clearTimeout(retryTimer)
     retryTimer = null
+  }
+  if (captureTimer) {
+    clearTimeout(captureTimer)
+    captureTimer = null
   }
   if (refreshTimer) {
     clearInterval(refreshTimer)
@@ -1123,8 +1189,16 @@ onUnmounted(() => {
 
     <!-- Canvas -->
     <div ref="containerRef" class="mini-kline-canvas-wrap">
-      <div v-if="isLoading" class="mini-kline-loading">加载中...</div>
-      <div v-else-if="hasError" class="mini-kline-error">加载失败</div>
+      <!-- [WHAT] 进页面先显示上次渲染的快照占位，避免白底 + 「加载中」突兀闪烁；无快照才显示「加载中」 -->
+      <img
+        v-if="snapshot && (isLoading || hasError)"
+        :src="snapshot"
+        class="mini-kline-snapshot"
+        alt=""
+        aria-hidden="true"
+      />
+      <div v-if="isLoading && !snapshot" class="mini-kline-loading">加载中...</div>
+      <div v-else-if="hasError && !snapshot" class="mini-kline-error">加载失败</div>
       <canvas
         v-show="!isLoading && !hasError"
         ref="canvasRef"
@@ -1192,6 +1266,16 @@ onUnmounted(() => {
 .mini-kline-canvas {
   width: 100%;
   height: 100%;
+  display: block;
+}
+
+/* [WHAT] 上次渲染的快照占位：铺满画布区，进页面瞬间顶掉白底 + 加载中，加载完由 canvas 覆盖 */
+.mini-kline-snapshot {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
   display: block;
 }
 

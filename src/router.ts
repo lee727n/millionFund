@@ -37,6 +37,12 @@ const router = createRouter({
       meta: { title: '市场指数', keepAlive: true }
     },
     {
+      path: '/us-sector',
+      name: 'us-sector',
+      component: () => import('@/views/USMarketSector.vue'),
+      meta: { title: '北美产业' }
+    },
+    {
       path: '/ai-tracking',
       name: 'ai-tracking',
       component: () => import('@/views/AITracking.vue'),

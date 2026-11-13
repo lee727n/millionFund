@@ -12,6 +12,7 @@ import {
   getPanoramaColWidths, savePanoramaColWidths,
   getPanoramaAccountOrder, savePanoramaAccountOrder,
   getPanoramaAccountCash, savePanoramaAccountCash,
+  getPanoramaModuleHeights, savePanoramaModuleHeights,
   PANORAMA_ACCOUNT_KEYS
 } from '@/utils/storage'
 import StarKLinePanel from '@/components/StarKLinePanel.vue'
@@ -31,6 +32,7 @@ import FundName from '@/components/FundName.vue'
 import AccountReturnCurve from '@/components/AccountReturnCurve.vue'
 import IndexTimeShareChart from '@/components/IndexTimeShareChart.vue'
 import { useTabbar } from '@/composables/useTabbar'
+import { fetchUsSectorOverview, type UsSectorOverview, type UsSectorData } from '@/api/usSector'
 
 const router = useRouter()
 const holdingStore = useHoldingStore()
@@ -47,6 +49,50 @@ const { tabbarForceShow, toggleTabbar } = useTabbar()
 // ============ 基础状态 ============
 const indices = ref<MarketIndexSimple[]>([])
 const refreshing = ref(false)
+
+// ============ 美区产业板块数据 ============
+// [WHAT] 北美产业板块实时涨跌幅，放在第三列上半部分
+const usSectorOverview = ref<UsSectorOverview | null>(null)
+const usSectorLoading = ref(false)
+
+async function loadUsSector() {
+  usSectorLoading.value = true
+  try {
+    usSectorOverview.value = await fetchUsSectorOverview()
+  } catch (e) {
+    console.error('[Panorama] 美区板块加载失败:', e)
+  } finally {
+    usSectorLoading.value = false
+  }
+}
+
+// [WHAT] 美区板块涨跌幅颜色
+function usSectorColor(change: number): string {
+  if (change > 0.01) return 'var(--color-up)'
+  if (change < -0.01) return 'var(--color-down)'
+  return 'var(--text-secondary)'
+}
+
+// [WHAT] 美区板块进度条宽度（按当日最大涨跌幅归一化）
+const usSectorMaxAbs = computed(() => {
+  const sectors = usSectorOverview.value?.sectors || []
+  if (sectors.length === 0) return 1
+  return Math.max(...sectors.map(s => Math.abs(s.changePercent)), 0.01)
+})
+function usSectorBarWidth(change: number): number {
+  return Math.min((Math.abs(change) / usSectorMaxAbs.value) * 100, 100)
+}
+
+// ============ 美区板块代表标的详情弹窗 ============
+// [WHAT] 点击北美产业板块方块，弹出该板块所有代表标的的实时行情
+// [STYLE] 参考前10大重仓股弹窗的卡片网格布局
+const usSectorDetailModal = ref<{ open: boolean; sector: UsSectorData | null }>({
+  open: false, sector: null,
+})
+
+function openUsSectorDetail(sector: UsSectorData) {
+  usSectorDetailModal.value = { open: true, sector }
+}
 
 // ============ 指数分时展开 ============
 // [WHAT] 顶部指数（A 股）点击展开，右侧显示当天完整分时曲线
@@ -218,6 +264,127 @@ function onDragEnd() {
   }
 }
 
+// ============ 列内模块垂直拖拽调整 ============
+// [WHAT] 列3（美区+AI追踪）、列4（量化观察+AI分析+交易记录）内部模块高度可上下拖拽
+// [HOW] 类似水平拖拽，用 flexBasis 百分比控制，拖拽时调整相邻两模块比例
+// 列3模块: 0=美区产业 1=AI追踪
+// 列4模块: 0=量化观察 1=AI交易分析 2=交易记录
+// [WHAT] 高度比例从 localStorage 读取，拖拽结束后落盘，避免每次重拖
+const savedModuleHeights = getPanoramaModuleHeights()
+const rowHeightsCol3 = ref<number[]>([...savedModuleHeights.col3])
+const rowHeightsCol4 = ref<number[]>([...savedModuleHeights.col4])
+
+interface RowDragState {
+  col: 3 | 4           // 哪一列
+  index: number        // 分隔条索引（第几个分隔条）
+  startY: number       // 起始鼠标 Y
+  startHeights: number[]  // 起始高度比例
+}
+const draggingRowResizer = ref<RowDragState | null>(null)
+const colCenterRef = ref<HTMLElement | null>(null)
+const colRightRef = ref<HTMLElement | null>(null)
+
+const ROW_RESIZER_HEIGHT = 6  // 与 .row-resizer 的高度保持一致
+const MIN_ROW_HEIGHT = 10     // 每个模块最小 10%
+
+function rowStyle(col: 3 | 4, index: number) {
+  const heights = col === 3 ? rowHeightsCol3.value : rowHeightsCol4.value
+  return {
+    flexBasis: `calc(${heights[index]}% - ${ROW_RESIZER_HEIGHT}px)`,
+    flexGrow: 0,
+    flexShrink: 0,
+  }
+}
+
+function onRowResizerMouseDown(e: MouseEvent, col: 3 | 4, index: number) {
+  e.preventDefault()
+  e.stopPropagation()
+  const heights = col === 3 ? rowHeightsCol3.value : rowHeightsCol4.value
+  draggingRowResizer.value = {
+    col,
+    index,
+    startY: e.clientY,
+    startHeights: [...heights],
+  }
+  document.body.style.cursor = 'row-resize'
+  document.body.style.userSelect = 'none'
+}
+
+function onRowResizerTouchStart(e: TouchEvent, col: 3 | 4, index: number) {
+  e.preventDefault()
+  e.stopPropagation()
+  const heights = col === 3 ? rowHeightsCol3.value : rowHeightsCol4.value
+  draggingRowResizer.value = {
+    col,
+    index,
+    startY: e.touches[0].clientY,
+    startHeights: [...heights],
+  }
+}
+
+function handleRowDragMove(currentY: number) {
+  const state = draggingRowResizer.value
+  if (!state) return
+  const colEl = state.col === 3 ? colCenterRef.value : colRightRef.value
+  if (!colEl) return
+  const colHeight = colEl.clientHeight
+  if (colHeight <= 0) return
+
+  const deltaPct = ((currentY - state.startY) / colHeight) * 100
+  const idx = state.index
+  const start = state.startHeights
+
+  // 上方模块增加，下方模块减少
+  let up = start[idx] + deltaPct
+  let down = start[idx + 1] - deltaPct
+
+  // 约束：不小于最小高度
+  if (up < MIN_ROW_HEIGHT) { up = MIN_ROW_HEIGHT; down = start[idx] + start[idx + 1] - MIN_ROW_HEIGHT }
+  if (down < MIN_ROW_HEIGHT) { down = MIN_ROW_HEIGHT; up = start[idx] + start[idx + 1] - MIN_ROW_HEIGHT }
+
+  const next = [...start]
+  next[idx] = up
+  next[idx + 1] = down
+
+  if (state.col === 3) rowHeightsCol3.value = next
+  else rowHeightsCol4.value = next
+}
+
+function onRowMouseMove(e: MouseEvent) {
+  if (draggingRowResizer.value === null) return
+  handleRowDragMove(e.clientY)
+}
+
+function onRowTouchMove(e: TouchEvent) {
+  if (draggingRowResizer.value === null) return
+  e.preventDefault()
+  handleRowDragMove(e.touches[0].clientY)
+}
+
+function onRowDragEnd() {
+  if (draggingRowResizer.value !== null) {
+    draggingRowResizer.value = null
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+    // [WHAT] 拖拽结束即持久化当前列内模块高度比例
+    savePanoramaModuleHeights({ col3: rowHeightsCol3.value, col4: rowHeightsCol4.value })
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('mousemove', onRowMouseMove)
+  window.addEventListener('mouseup', onRowDragEnd)
+  window.addEventListener('touchmove', onRowTouchMove, { passive: false })
+  window.addEventListener('touchend', onRowDragEnd)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('mousemove', onRowMouseMove)
+  window.removeEventListener('mouseup', onRowDragEnd)
+  window.removeEventListener('touchmove', onRowTouchMove)
+  window.removeEventListener('touchend', onRowDragEnd)
+})
+
 onMounted(() => {
   window.addEventListener('mousemove', onMouseMove)
   window.addEventListener('mouseup', onDragEnd)
@@ -298,6 +465,11 @@ function openStarKLine() {
   window.open('/star-kline', '_blank')
 }
 
+// [WHAT] 打开北美产业板块行情页（新标签页，不打断全景大屏）
+function openUsSector() {
+  window.open('/us-sector', '_blank')
+}
+
 // ============ K线全景列 ============
 const klinePanelRef = ref<InstanceType<typeof StarKLinePanel> | null>(null)
 const klinePeriod = ref<'1m' | '3m' | '6m' | '1y'>('3m')
@@ -331,11 +503,13 @@ async function openTopHoldings(fund: any, event: Event) {
 }
 
 // ============ Portfolio 持仓 ============
+// [WHAT] 每个账户内基金按「累计收益」(addedGain = 真ROI = (现价-买价)/买价) 降序排列
+// [WHY] 用户要求改成按累计收益从高到低排，原来按当天估值(todayChange)排
 function sortByChange(funds: any[]) {
   return [...funds].sort((a, b) => {
-    const ca = parseFloat(a.todayChange || '0')
-    const cb = parseFloat(b.todayChange || '0')
-    return cb - ca
+    const ga = typeof a.addedGain === 'number' ? a.addedGain : -Infinity
+    const gb = typeof b.addedGain === 'number' ? b.addedGain : -Infinity
+    return gb - ga
   })
 }
 
@@ -466,6 +640,14 @@ const accountSections = computed(() => {
       const mv = statsOf[key].marketValue
       const totalPosition = cash + mv
       const posPct = totalPosition > 0 ? Math.min(100, (mv / totalPosition) * 100) : 0
+      // [WHAT] QD占比（账户头部徽标用）= 该账户 QDII 市值 / 账户市值
+      const qdMv = (fundsOf[key] as any[])
+        .filter((f: any) => f.isQDII)
+        .reduce((t: number, f: any) => t + (f.marketValue || 0), 0)
+      const qdPct = mv > 0 ? (qdMv / mv) * 100 : 0
+      // [WHAT] 账户持仓收益率（真ROI）= 总盈亏 / 总成本，总成本 = Σ(份额 × 买入净值)
+      const totalCost = (fundsOf[key] as any[]).reduce((t: number, f: any) => t + (f.shares || 0) * (f.buyNetValue || 0), 0)
+      const holdingReturnRate = totalCost > 0 ? ((mv - totalCost) / totalCost) * 100 : 0
       return {
         key,
         label: meta[key].label,
@@ -476,7 +658,9 @@ const accountSections = computed(() => {
         stats: statsOf[key],
         cash,
         totalPosition,
-        posPct
+        posPct,
+        qdPct,
+        holdingReturnRate
       }
     })
 })
@@ -696,7 +880,7 @@ function getSourceIconSrc(source?: string) {
 }
 
 // ============ 顶部：QD 占比 + 定投概览模块 ============
-// [WHAT] 在「利润率」与「交易状态」之间展示：总 QDII 市值占 (现金+市值) 比例；
+// [WHAT] 在「利润率」与「交易状态」之间展示：总 QDII 市值占市值比例；
 //        三账户各自的 QD 占比、日均定投额、剩余可投天数。不额外增加顶栏高度。
 const QD_ACCOUNT_KEYS = ['ali', 'TX', 'JD'] as const
 const qdAccountMeta: Record<string, { label: string; icon: string }> = {
@@ -912,6 +1096,9 @@ async function refreshAll(forceRefresh: boolean = false) {
 
     // 3. 刷新指数
     await loadIndices()
+
+    // 3.5 刷新美区产业板块（并发，不阻塞主流程）
+    loadUsSector()
 
     // 4. K线全景列跟着刷
     // [WHAT] 实时估值已经由上面的 loadFundData → liveFundData 自动带过去（图会自己重绘）；
@@ -1526,9 +1713,6 @@ const aiLiveIsNavMap = computed(() => {
               :title="`${a.label}：QD市值 ${fmtMoney(a.qdMv)} / 市值 ${fmtMoney(a.mv)}（占 ${fmtRatio(a.qdPct)}）；日均定投 ¥${Math.round(a.dailyRate)}，按当前现金可投 ${a.daysRemaining === Infinity ? '∞' : a.daysRemaining} 天`"
             >
               <img class="qd-dca-acc-icon" :src="a.icon" :alt="a.label" @error="onLogoError" />
-              <span class="qd-dca-acc-name">{{ a.label }}</span>
-              <span class="qd-dca-acc-qd">QD {{ fmtRatio(a.qdPct) }}</span>
-              <span class="qd-dca-acc-sep">·</span>
               <template v-if="a.planCount > 0">
                 <span class="qd-dca-acc-dca">定投 ¥{{ Math.round(a.dailyRate) }}/天</span>
                 <span class="qd-dca-acc-days">可投 {{ a.daysRemaining === Infinity ? '∞' : a.daysRemaining }}天</span>
@@ -1703,7 +1887,6 @@ const aiLiveIsNavMap = computed(() => {
                 >&#8942;&#8942;</span>
                 <img v-if="acc.icon" :src="acc.icon" class="account-icon" />
                 <span v-else class="account-icon-fallback">{{ acc.fallback }}</span>
-                <span class="account-count">{{ acc.stats.count }} 只</span>
                 <span
                   v-if="acc.key !== 'other'"
                   class="account-cash"
@@ -1721,7 +1904,8 @@ const aiLiveIsNavMap = computed(() => {
                   <div class="pos-track">
                     <div class="pos-fill" :style="{ width: acc.posPct + '%' }"></div>
                   </div>
-                  <span class="pos-label">{{ fmtPct(acc.posPct) }}</span>
+                  <span class="pos-label">{{ Math.round(acc.posPct) + '%' }}</span>
+                  <span class="pano-qd-badge" :title="`QDII 占比 ${fmtRatio(acc.qdPct)}`">QD {{ fmtRatio(acc.qdPct) }}</span>
                 </div>
                 <span v-else class="account-position-empty">—</span>
                 <!-- [WHAT] 当日收益曲线：画在持仓进度条和市值之间，小示意图
@@ -1733,6 +1917,11 @@ const aiLiveIsNavMap = computed(() => {
                   :base="Math.max(0, (acc.stats.marketValue || 0) - (acc.stats.todayProfit || 0))"
                 />
                 <div class="account-spacer"></div>
+                <span
+                  class="account-return-badge"
+                  :class="acc.holdingReturnRate >= 0 ? 'up' : 'down'"
+                  :title="`账户持仓收益率 ${fmtPct(acc.holdingReturnRate)}`"
+                >{{ (acc.holdingReturnRate >= 0 ? '+' : '') + acc.holdingReturnRate.toFixed(2) + '%' }}</span>
                 <span class="account-stat">{{ fmtMoney(acc.stats.marketValue) }}</span>
                 <span
                   v-if="acc.key !== 'other'"
@@ -1886,46 +2075,46 @@ const aiLiveIsNavMap = computed(() => {
         @touchstart="onResizerTouchStart($event, 1)"
       ><div class="col-resizer-handle"></div></div>
 
-      <!-- ========== 中列：量化观察 + AI追踪 ========== -->
-      <section class="col col-center" :style="colStyle(2)">
-        <!-- 量化观察 -->
-        <div class="panel-block">
+      <!-- ========== 中列：美区产业板块 + AI追踪 ========== -->
+      <section class="col col-center" :style="colStyle(2)" ref="colCenterRef">
+        <!-- 美区产业板块（简洁版，无涨跌统计） -->
+        <div class="panel-block panel-block-us-sector" :style="rowStyle(3, 0)">
           <div class="panel-header">
-            <span class="panel-title">🔍 量化观察</span>
-            <span class="panel-sub">{{ observeHoldings.length }} 只观察中</span>
+            <span class="panel-title">🌎 北美产业</span>
+            <span class="panel-sub" v-if="usSectorOverview">{{ usSectorOverview.updateTime }}</span>
+            <span class="panel-link" @click="openUsSector">详情 →</span>
           </div>
-          <div class="observe-list" v-if="observeHoldings.length > 0">
-            <div 
-              v-for="fund in observeHoldings" 
-              :key="fund.code"
-              class="observe-row"
-              @click="goDetail(fund.code)"
+          <div class="us-sector-grid" v-if="usSectorOverview && usSectorOverview.sectors.length > 0">
+            <div
+              v-for="sector in usSectorOverview.sectors"
+              :key="sector.key"
+              class="us-sector-item"
+              @click="openUsSectorDetail(sector)"
             >
-              <!-- 名称 + 行业备注：包一层 flex:1 容器，保证行业紧跟名称，同时把右侧指标整体顶到右端 -->
-              <div class="observe-name-wrap">
-                <FundName :code="fund.code" :name="fund.name" :slice="10" class="observe-name" @click.stop="openTopHoldings(fund, $event)" />
-                <span v-if="fund.industrySectors" class="fm-industry observe-industry" :title="'行业：' + fund.industrySectors">{{ fund.industrySectors?.replace(/\n+/g, '·').trim() }}</span>
+              <div class="us-sector-item-name">
+                <span class="us-sector-item-icon" :style="{ color: sector.color }">{{ sector.icon }}</span>
+                {{ sector.name }}
               </div>
-              <span 
-                class="observe-today"
-                :class="fund.todayChange && parseFloat(fund.todayChange) >= 0 ? 'up' : 'down'"
-              >
-                {{ fund.todayChange ? fmtPct(parseFloat(fund.todayChange)) : '--' }}
-              </span>
-              <span 
-                class="observe-added" 
-                v-if="fund.addedGain !== undefined" 
-                :class="fund.addedGain >= 0 ? 'up' : 'down'"
-              >
-                累{{ fund.addedGain >= 0 ? '+' : '' }}{{ fund.addedGain.toFixed(2) }}%
-              </span>
+              <div
+                class="us-sector-item-change"
+                :style="{ color: usSectorColor(sector.changePercent) }"
+              >{{ sector.changePercent >= 0 ? '+' : '' }}{{ sector.changePercent.toFixed(2) }}%</div>
             </div>
           </div>
-          <div v-else class="empty-hint">暂无观察标的</div>
+          <div v-else-if="usSectorLoading" class="empty-hint">加载中...</div>
+          <div v-else class="empty-hint">暂无数据</div>
         </div>
 
+        <!-- 垂直拖拽分隔条：美区产业 | AI追踪 -->
+        <div
+          class="row-resizer"
+          :class="{ active: draggingRowResizer?.col === 3 && draggingRowResizer?.index === 0 }"
+          @mousedown="onRowResizerMouseDown($event, 3, 0)"
+          @touchstart="onRowResizerTouchStart($event, 3, 0)"
+        ><div class="row-resizer-handle"></div></div>
+
         <!-- AI 追踪 -->
-        <div class="panel-block panel-block-tracking">
+        <div class="panel-block panel-block-tracking" :style="rowStyle(3, 1)">
           <div class="panel-header">
             <span class="panel-title">🤖 AI 追踪</span>
             <span class="panel-sub">{{ aiTrackStats.success }}/{{ aiTrackStats.total }} 成功</span>
@@ -1969,10 +2158,54 @@ const aiLiveIsNavMap = computed(() => {
         @touchstart="onResizerTouchStart($event, 2)"
       ><div class="col-resizer-handle"></div></div>
 
-      <!-- ========== 右列：交易记录 + AI 交易分析 ========== -->
-      <section class="col col-right" :style="colStyle(3)">
+      <!-- ========== 右列：量化观察 + AI 交易分析 + 交易记录 ========== -->
+      <section class="col col-right" :style="colStyle(3)" ref="colRightRef">
+        <!-- 量化观察 -->
+        <div class="panel-block panel-block-observe" :style="rowStyle(4, 0)">
+          <div class="panel-header">
+            <span class="panel-title">🔍 量化观察</span>
+            <span class="panel-sub">{{ observeHoldings.length }} 只观察中</span>
+          </div>
+          <div class="observe-list" v-if="observeHoldings.length > 0">
+            <div 
+              v-for="fund in observeHoldings" 
+              :key="fund.code"
+              class="observe-row"
+              @click="goDetail(fund.code)"
+            >
+              <div class="observe-name-wrap">
+                <FundName :code="fund.code" :name="fund.name" :slice="10" class="observe-name" @click.stop="openTopHoldings(fund, $event)" />
+                <span class="observe-code" :title="fund.code">{{ fund.code }}</span>
+                <span v-if="fund.industrySectors" class="fm-industry observe-industry" :title="'行业：' + fund.industrySectors">{{ fund.industrySectors?.replace(/\n+/g, '·').trim() }}</span>
+              </div>
+              <span 
+                class="observe-today"
+                :class="fund.todayChange && parseFloat(fund.todayChange) >= 0 ? 'up' : 'down'"
+              >
+                {{ fund.todayChange ? fmtPct(parseFloat(fund.todayChange)) : '--' }}
+              </span>
+              <span 
+                class="observe-added" 
+                v-if="fund.addedGain !== undefined" 
+                :class="fund.addedGain >= 0 ? 'up' : 'down'"
+              >
+                累{{ fund.addedGain >= 0 ? '+' : '' }}{{ fund.addedGain.toFixed(2) }}%
+              </span>
+            </div>
+          </div>
+          <div v-else class="empty-hint">暂无观察标的</div>
+        </div>
+
+        <!-- 垂直拖拽分隔条：量化观察 | AI交易分析 -->
+        <div
+          class="row-resizer"
+          :class="{ active: draggingRowResizer?.col === 4 && draggingRowResizer?.index === 0 }"
+          @mousedown="onRowResizerMouseDown($event, 4, 0)"
+          @touchstart="onRowResizerTouchStart($event, 4, 0)"
+        ><div class="row-resizer-handle"></div></div>
+
         <!-- AI 交易分析 -->
-        <div class="panel-block">
+        <div class="panel-block panel-block-ai-analysis" :style="rowStyle(4, 1)">
           <div class="panel-header">
             <span class="panel-title">📊 AI 交易分析</span>
             <span class="panel-sub">{{ aiAnalysis.summary.totalTrades }} 笔交易</span>
@@ -2007,8 +2240,16 @@ const aiLiveIsNavMap = computed(() => {
           <div v-else class="ai-no-signal">✅ 暂无交易信号</div>
         </div>
 
+        <!-- 垂直拖拽分隔条：AI交易分析 | 交易记录 -->
+        <div
+          class="row-resizer"
+          :class="{ active: draggingRowResizer?.col === 4 && draggingRowResizer?.index === 1 }"
+          @mousedown="onRowResizerMouseDown($event, 4, 1)"
+          @touchstart="onRowResizerTouchStart($event, 4, 1)"
+        ><div class="row-resizer-handle"></div></div>
+
         <!-- 交易记录（按基金分组，Trader 同款 UI） -->
-        <div class="panel-block panel-block-trades">
+        <div class="panel-block panel-block-trades" :style="rowStyle(4, 2)">
           <div class="panel-header">
             <span class="panel-title">📋 交易记录</span>
             <!-- 时间过滤下拉：按「交易日」而非自然日 -->
@@ -2383,6 +2624,44 @@ const aiLiveIsNavMap = computed(() => {
         <button class="pa-th-close" @click="topHoldingsModal.open = false">关闭</button>
       </div>
     </van-popup>
+
+    <!-- 美区板块代表标的详情弹窗（居中，参考重仓股弹窗） -->
+    <van-popup
+      v-model:show="usSectorDetailModal.open"
+      position="center"
+      round
+      :style="{ width: '88%', maxWidth: '420px', background: 'var(--bg-secondary)' }"
+    >
+      <div class="us-sector-detail" v-if="usSectorDetailModal.sector">
+        <div class="us-sd-header">
+          <span class="us-sd-icon" :style="{ color: usSectorDetailModal.sector.color }">{{ usSectorDetailModal.sector.icon }}</span>
+          <span class="us-sd-name">{{ usSectorDetailModal.sector.name }}</span>
+          <span
+            class="us-sd-change"
+            :style="{ color: usSectorColor(usSectorDetailModal.sector.changePercent) }"
+          >{{ usSectorDetailModal.sector.changePercent >= 0 ? '+' : '' }}{{ usSectorDetailModal.sector.changePercent.toFixed(2) }}%</span>
+        </div>
+        <div class="us-sd-sub">板块平均涨跌幅 · 共 {{ usSectorDetailModal.sector.quotes.length }} 只代表标的</div>
+
+        <div class="us-sd-grid">
+          <div
+            v-for="quote in [...usSectorDetailModal.sector.quotes].sort((a, b) => b.changePercent - a.changePercent)"
+            :key="quote.code"
+            class="us-sd-card"
+          >
+            <span class="us-sdc-name">{{ quote.name }}</span>
+            <div class="us-sdc-bottom">
+              <span class="us-sdc-code">{{ quote.code }}</span>
+              <span
+                class="us-sdc-change"
+                :class="quote.changePercent >= 0 ? 'up' : 'down'"
+              >{{ quote.changePercent >= 0 ? '+' : '' }}{{ quote.changePercent.toFixed(2) }}%</span>
+            </div>
+          </div>
+        </div>
+        <button class="us-sd-close" @click="usSectorDetailModal.open = false">关闭</button>
+      </div>
+    </van-popup>
   </div>
 </template>
 
@@ -2517,6 +2796,22 @@ const aiLiveIsNavMap = computed(() => {
 .trading-status.closed .live-dot { background: var(--text-muted); animation: none; }
 .trading-status.noon .live-dot { background: #f0883e; }
 
+/* ============ 账户头部：QDII 占比徽标（与手机版 QD 标签同款：白字紫底圆角） ============ */
+.pano-qd-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: 'SF Mono', Consolas, monospace;
+  color: #ffffff;
+  background-color: #9333ea;
+  border-radius: 8px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+  line-height: 1.4;
+}
+
 /* ============ 顶栏 QD占比 / 定投概览模块 ============
    [WHAT] 插入在「利润率」与「交易状态」之间；高度与 stat-block 对齐，不额外撑高顶栏。 */
 .qd-dca-panel {
@@ -2575,19 +2870,6 @@ const aiLiveIsNavMap = computed(() => {
   border-radius: 3px;
   object-fit: cover;
   flex-shrink: 0;
-}
-.qd-dca-acc-name {
-  font-size: 11px;
-  font-weight: 600;
-}
-.qd-dca-acc-qd {
-  font-size: 10px;
-  color: #f0883e;
-  font-variant-numeric: tabular-nums;
-}
-.qd-dca-acc-sep {
-  color: var(--text-muted);
-  font-size: 10px;
 }
 .qd-dca-acc-dca {
   font-size: 10px;
@@ -2930,6 +3212,38 @@ const aiLiveIsNavMap = computed(() => {
   box-shadow: 0 0 8px rgba(59, 130, 246, 0.4);
 }
 
+/* ============ 列内模块垂直拖拽分隔条 ============ */
+.row-resizer {
+  flex: 0 0 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  position: relative;
+  z-index: 10;
+}
+
+.row-resizer-handle {
+  width: 40px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-light);
+  transition: all 0.2s;
+}
+
+.row-resizer:hover .row-resizer-handle {
+  width: 60px;
+  height: 4px;
+  background: var(--color-primary, #3b82f6);
+}
+
+.row-resizer.active .row-resizer-handle {
+  width: 80%;
+  height: 4px;
+  background: var(--color-primary, #3b82f6);
+  box-shadow: 0 0 8px rgba(59, 130, 246, 0.4);
+}
+
 /* ============ Panel 通用 ============ */
 .panel-header {
   display: flex;
@@ -3148,11 +3462,6 @@ const aiLiveIsNavMap = computed(() => {
   background: var(--bg-primary);
 }
 
-.account-count {
-  font-size: 10px;
-  color: var(--text-muted);
-}
-
 .account-spacer { flex: 1; }
 
 .account-stat {
@@ -3160,6 +3469,23 @@ const aiLiveIsNavMap = computed(() => {
   font-weight: 600;
   font-family: 'SF Mono', Consolas, monospace;
 }
+
+/* [WHAT] 账户持仓收益率徽标：金额左侧，红绿背景 badge（正=红底 负=绿底），白字，类似 QD 徽标风格 */
+.account-return-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: 'SF Mono', Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  padding: 2px 7px;
+  border-radius: 6px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.account-return-badge.up { background: #ef4444; }   /* 正(盈利)：红底 */
+.account-return-badge.down { background: #22c55e; } /* 负(亏损)：绿底 */
 
 .account-profit {
   font-size: 12px;
@@ -3265,7 +3591,7 @@ const aiLiveIsNavMap = computed(() => {
 }
 .pos-track {
   position: relative;
-  width: 76px;
+  width: 38px;
   height: 8px;
   border-radius: 999px;
   background: var(--bg-tertiary, rgba(99, 102, 241, 0.10));
@@ -3308,7 +3634,7 @@ const aiLiveIsNavMap = computed(() => {
 }
 /* 窄屏收窄进度条，避免标题行溢出 */
 @media (max-width: 1280px) {
-  .pos-track { width: 56px; }
+  .pos-track { width: 28px; }
   .account-position-empty { width: 56px; }
 }
 
@@ -3575,10 +3901,80 @@ const aiLiveIsNavMap = computed(() => {
 
 /* ============ 中列 ============ */
 .col-center {
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding-bottom: 30px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
 }
+
+/* 美区产业板块：占列2上半 */
+.panel-block-us-sector {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.panel-block-us-sector .panel-header { flex-shrink: 0; }
+
+.us-sector-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  align-content: start;
+}
+
+.us-sector-item {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-light);
+  border-radius: 4px;
+  padding: 15px 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  text-align: center;
+  min-width: 0;
+  transition: border-color 0.15s, background 0.15s;
+  cursor: pointer;
+}
+
+.us-sector-item:hover {
+  border-color: var(--color-primary);
+  background: var(--bg-tertiary);
+}
+
+.us-sector-item-name {
+  font-size: 10px;
+  color: var(--text-primary);
+  line-height: 1.1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  flex-wrap: wrap;
+}
+
+.us-sector-item-icon {
+  font-size: 11px;
+  flex-shrink: 0;
+  line-height: 1;
+}
+
+.us-sector-item-change {
+  font-size: 12px;
+  font-weight: 700;
+  font-family: 'SF Mono', Consolas, monospace;
+  line-height: 1;
+}
+
+/* AI追踪：占列2下半 */
+.panel-block-tracking { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.panel-block-tracking .panel-header { flex-shrink: 0; }
 
 .panel-block {
   background: var(--bg-secondary);
@@ -3673,7 +4069,8 @@ const aiLiveIsNavMap = computed(() => {
 /* 量化观察 */
 .observe-list {
   padding: 8px 14px;
-  max-height: calc(50vh - 120px);
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -3707,6 +4104,17 @@ const aiLiveIsNavMap = computed(() => {
   min-width: 0;
 }
 
+.observe-code {
+  font-size: 10px;
+  font-family: 'SF Mono', Consolas, monospace;
+  color: rgba(255, 255, 255, 0.4);
+  background: rgba(255, 255, 255, 0.06);
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  letter-spacing: 0.3px;
+}
+
 .observe-today {
   font-size: 12px;
   font-weight: 700;
@@ -3728,9 +4136,6 @@ const aiLiveIsNavMap = computed(() => {
 .observe-added.down { background: rgba(81,207,102,0.12); color: var(--color-down); }
 
 /* AI 追踪 */
-.panel-block-tracking { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.panel-block-tracking .panel-header { flex-shrink: 0; }
-
 .track-list {
   padding: 8px 14px;
   overflow-y: auto;
@@ -3806,10 +4211,26 @@ const aiLiveIsNavMap = computed(() => {
 
 /* ============ 右列 ============ */
 .col-right {
-  overflow-y: auto;
-  overflow-x: hidden;
-  padding-bottom: 30px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
 }
+
+/* 量化观察：列3第一块 */
+.panel-block-observe {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.panel-block-observe .panel-header { flex-shrink: 0; }
+
+/* AI 交易分析：列3第二块 */
+.panel-block-ai-analysis {
+  flex: 0 0 auto;
+}
+.panel-block-ai-analysis .panel-header { flex-shrink: 0; }
 
 /* AI 交易分析 */
 /* 一行式：左边标签，右边数字徽章 */
@@ -4389,6 +4810,115 @@ const aiLiveIsNavMap = computed(() => {
   color: #f1f5f9;
 }
 .pa-dialog-close { cursor: pointer; font-size: 16px; color: #94a3b8; }
+
+/* ========== 美区板块代表标的详情弹窗（参考重仓股弹窗风格） ========== */
+.us-sector-detail {
+  padding: 20px;
+}
+
+.us-sd-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.us-sd-icon {
+  font-size: 20px;
+}
+
+.us-sd-name {
+  font-size: 18px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.us-sd-change {
+  font-size: 18px;
+  font-weight: 700;
+  font-family: 'SF Mono', Consolas, monospace;
+  margin-left: auto;
+}
+
+.us-sd-sub {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-bottom: 16px;
+}
+
+.us-sd-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+.us-sd-card {
+  background: rgba(255,255,255,0.05);
+  border-radius: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(255,255,255,0.08);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.us-sdc-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #e2e8f0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.3;
+}
+
+.us-sdc-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.us-sdc-code {
+  font-size: 11px;
+  color: #94a3b8;
+  font-family: 'SF Mono', Consolas, monospace;
+}
+
+.us-sdc-change {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+}
+
+.us-sdc-change.up {
+  color: #ef4444;
+  background: rgba(239,68,68,0.12);
+}
+
+.us-sdc-change.down {
+  color: #22c55e;
+  background: rgba(34,197,94,0.12);
+}
+
+.us-sd-close {
+  width: 100%;
+  height: 40px;
+  margin-top: 16px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #0ea5e9, #22d3ee);
+  color: #05263b;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
 .pa-dialog-close:hover { color: #e2e8f0; }
 
 .pa-dialog-body { padding: 16px; }

@@ -17,6 +17,8 @@ export const STORAGE_KEYS = {
   PANORAMA_ACCOUNT_ORDER: 'panorama_account_order',
   PANORAMA_ACCOUNT_HEIGHTS: 'panorama_account_heights',
   PANORAMA_ACCOUNT_CASH: 'panorama_account_cash',
+  /** [WHAT] 全景大屏第3/4列内部各模块（量化观察/AI追踪/AI分析/交易记录）的高度比例。中性命名，版本清理不会误删 */
+  PANORAMA_MODULE_HEIGHTS: 'panorama_module_heights',
   /** [WHAT] 定投（DCA）计划列表。中性命名、不带 fund_/api_/market_/estimate_ 前缀，版本清理不会误删 */
   DCA_PLANS: 'dca_plans',
   /** [WHAT] 备份/恢复时落地的「每账户每日定投额」（元/交易日），手机端无完整计划时用于展示 定投¥/天、可投天数。中性命名，版本清理不会误删 */
@@ -25,6 +27,9 @@ export const STORAGE_KEYS = {
   INTRADAY_RETURN_SERIES: 'intraday_return_series',
   // [WHAT] 需要在版本更新时清除的缓存 key 前缀
   CACHE_PREFIXES: ['fund_', 'api_', 'market_', 'estimate_']
+  // [WHAT] 星标K线快照前缀（MiniKLineChart 用，存 canvas 截图）。
+  //        [WHY] 故意用 `skp_` 中性前缀，命中不了上面的 CACHE_PREFIXES，版本清理不会误删；
+  //              且 key 含 code+period+主题，深浅色快照互不覆盖。改 CACHE_PREFIXES 前务必确认不含 `skp_`。
 } as const
 
 /**
@@ -806,6 +811,50 @@ export function savePanoramaAccountCash(cash: Record<string, number>): void {
     out[k] = typeof v === 'number' && isFinite(v) ? v : 0
   }
   setItem(STORAGE_KEYS.PANORAMA_ACCOUNT_CASH, out)
+}
+
+// ========== 全景大屏第3/4列：内部模块高度比例 ==========
+// [WHAT] 第3列=量化观察+AI追踪（2 模块），第4列=量化观察+AI分析+交易记录（3 模块），
+//        列内模块可上下拖拽调高度，需要持久化用户设置，避免每次重拖。
+export interface PanoramaModuleHeights {
+  col3: number[]  // 默认 [50, 50]
+  col4: number[]  // 默认 [33, 22, 45]
+}
+
+const DEFAULT_MODULE_HEIGHTS: PanoramaModuleHeights = {
+  col3: [50, 50],
+  col4: [33, 22, 45]
+}
+
+/** [WHAT] 模块高度归一化：非法/长度不符回退默认，并保证每列比例之和 ≈ 100% */
+function normalizeModuleHeights(raw: unknown): PanoramaModuleHeights {
+  const out: PanoramaModuleHeights = {
+    col3: [...DEFAULT_MODULE_HEIGHTS.col3],
+    col4: [...DEFAULT_MODULE_HEIGHTS.col4]
+  }
+  if (!raw || typeof raw !== 'object') return out
+  const obj = raw as Record<string, unknown>
+  const fix = (arr: unknown, def: number[]): number[] => {
+    if (!Array.isArray(arr) || arr.length !== def.length) return [...def]
+    const nums = arr.map(n => (typeof n === 'number' && isFinite(n) ? n : NaN))
+    if (nums.some(n => isNaN(n))) return [...def]
+    const sum = nums.reduce((a, b) => a + b, 0)
+    if (sum <= 0) return [...def]
+    return nums.map(n => +(n * 100 / sum).toFixed(2))
+  }
+  out.col3 = fix(obj.col3, DEFAULT_MODULE_HEIGHTS.col3)
+  out.col4 = fix(obj.col4, DEFAULT_MODULE_HEIGHTS.col4)
+  return out
+}
+
+/** 获取第3/4列内部模块高度比例 */
+export function getPanoramaModuleHeights(): PanoramaModuleHeights {
+  return normalizeModuleHeights(getItem<PanoramaModuleHeights>(STORAGE_KEYS.PANORAMA_MODULE_HEIGHTS, DEFAULT_MODULE_HEIGHTS))
+}
+
+/** 保存第3/4列内部模块高度比例 */
+export function savePanoramaModuleHeights(h: PanoramaModuleHeights): void {
+  setItem(STORAGE_KEYS.PANORAMA_MODULE_HEIGHTS, normalizeModuleHeights(h))
 }
 
 // ========== 定投：每账户每日定投额（备份/恢复落地用） ==========
