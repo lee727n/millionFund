@@ -558,6 +558,15 @@ const accountCash = ref<Record<string, number>>(getPanoramaAccountCash())
 function getAccountCash(key: string): number {
   return accountCash.value[key] || 0
 }
+
+// [WHY] 全景页是 keep-alive 缓存的，setup 只执行一次；云/本地恢复备份后现金已写回 localStorage，
+//       但这里不会重挂载、accountCash 仍是恢复前的旧值，看起来就像「现金没恢复出来」。
+// [WHAT] 监听恢复事件，重新读回现金，顶栏汇总与各账户现金即时刷新。
+function onBackupRestored() {
+  accountCash.value = getPanoramaAccountCash()
+}
+onMounted(() => window.addEventListener('backup-restored', onBackupRestored))
+onUnmounted(() => window.removeEventListener('backup-restored', onBackupRestored))
 const totalCash = computed(() =>
   CASH_ACCOUNT_KEYS.reduce((t, k) => t + getAccountCash(k), 0)
 )
@@ -1124,10 +1133,7 @@ onMounted(async () => {
   // [FIX] 等待 initHoldings 完成，确保 isUpdated 字段被正确设置
   await holdingStore.initHoldings()
 
-  // 先加载指数（快）
-  loadIndices()
-
-  // 完整刷新（拉取所有基金实时数据）
+  // 完整刷新内部已包含指数、基金估值和板块数据，启动不再额外预加载一次指数
   await refreshAll()
 
   // 1 秒级倒计时：归零时自动触发一次非强制刷新（复用缓存），并复位到 60s
@@ -2209,17 +2215,12 @@ const aiLiveIsNavMap = computed(() => {
           <div class="panel-header">
             <span class="panel-title">📊 AI 交易分析</span>
             <span class="panel-sub">{{ aiAnalysis.summary.totalTrades }} 笔交易</span>
-            <span class="panel-link" @click="goTradeCenter()">详情 →</span>
-          </div>
-
-          <!-- 汇总统计 -->
-          <!-- 只保留待处理信号数，压成一行（累计盈亏/最佳/最差已移除，省空间给信号列表） -->
-          <div class="ai-summary">
-            <span class="ai-summary-label">待处理信号</span>
             <span
-              class="ai-summary-count"
+              class="ai-signal-count"
               :class="{ 'has-signal': aiAnalysis.signals.length > 0 }"
+              :title="`待处理信号 ${aiAnalysis.signals.length}`"
             >{{ aiAnalysis.signals.length }}</span>
+            <span class="panel-link" @click="goTradeCenter()">详情 →</span>
           </div>
 
           <!-- 信号列表 -->
@@ -4232,38 +4233,24 @@ const aiLiveIsNavMap = computed(() => {
 }
 .panel-block-ai-analysis .panel-header { flex-shrink: 0; }
 
-/* AI 交易分析 */
-/* 一行式：左边标签，右边数字徽章 */
-.ai-summary {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 14px;
-  border-bottom: 1px solid var(--border-light);
-  flex-shrink: 0;
-}
-
-.ai-summary-label {
+/* AI 交易分析：待处理信号数直接跟在「N 笔交易」后面 */
+/* 无信号=灰扑扑，有信号=琥珀色高亮 */
+.ai-signal-count {
   font-size: 11px;
-  color: var(--text-muted);
-}
-
-/* 无信号=灰扑扑，有信号=琥珀色高亮，一眼分辨 */
-.ai-summary-count {
-  font-size: 14px;
   font-weight: 700;
+  line-height: 1.4;
   font-family: 'SF Mono', Consolas, monospace;
   color: var(--text-secondary);
-  min-width: 26px;
+  min-width: 24px;
   text-align: center;
-  padding: 1px 9px;
+  padding: 1px 7px;
   border-radius: 4px;
   background: var(--bg-primary);
   border: 1px solid transparent;
   transition: all 0.2s;
 }
 
-.ai-summary-count.has-signal {
+.ai-signal-count.has-signal {
   color: #fbbf24;
   background: rgba(251, 191, 36, 0.14);
   border-color: rgba(251, 191, 36, 0.3);

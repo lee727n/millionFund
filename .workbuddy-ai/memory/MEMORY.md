@@ -23,7 +23,10 @@
 ## 估值架构与字段语义
 - `useFundValuation`=估值层；`holdingStore.updateHoldingWithAccurateData`=收益层。需估值页面复用 composable，勿内联。
 - `fetchFundAccurateData` 字段：`navIsCurrent`（今天交易能否用此净值确认只看它，绝不能用 `dataSource!=='nav'` 代替）；`isNav`（currentValue 是净值/估值的唯一判定出口）。交易时间内估值拉取失败强制 `currentValue=0`（保护市值不被旧净值污染），星标K线应回退 `nav` 兜底。
+- **净值快照不可被 0 污染（2026-11-23）**：`updateHoldingWithAccurateData` 只在价格 >0 时 `updateFundNetValue`；`currentValue<=0` 且本地无有效价格（云恢复后按设计被剥掉）时用 `data.nav` 兜底算市值（按净值语义：isNav=true/dataSource='local_cache'/valueDate=navDate），绝不覆盖本地已有的有效价格。反例：011062 广发中债无 fundgz 估值，旧代码把 `fund_net_values[011062]` 写成 0 并随云备份上传，恢复后市值显示 0。
 - **两个「今天」必须分开**（共用 `isNavUpToDate`，传不同 today）：`getCalendarDateStr()` 自然日（估值/交易守卫/缓存新鲜度）；`getProgressDateStr()` 仅进度条专用，9点前归属上一工作日。非交易日 `getProgressDateStr()` 也归属上一工作日（`isWorkday()` 借 `isHolidaySync`）；净值缓存窗口 `hour<18`。
+- **`holdingNavIsCurrent()` 必须同时判 `h.isNav===true`**（2026-11-24）：盘中估值的 `valueDate` 也是今天，旧逻辑只比日期会把估值当「今日净值已出」→ 估值单被提前确认为「净」、快路径跳过刷新。两处（holding.ts / useFundValuation.ts）都要有这个守卫。
+- **买入口径铁律（2026-11-24，双模式）**：批量录入弹窗每条有「今天买入」勾选框（默认勾）。勾选=今天新买入：收益字段禁用，走 `commitFundPurchase`，买点=今天，盘中估值标 `estimated/estimateAtTrade`，净值公布后重算份额；不勾=前几天买的今天补录：走 `commitHistoricalHolding`（旧批量导入口径，`data.nav` 算份额、`navDate` 买点、收益反推 buyNetValue、不标 estimated、不动现金）。两条路径都在 `src/composables/useFundPurchase.ts`；单个添加只走新买入。Detail/全景长按右键的「调成本」是独立功能（昨日 nav 换算份额，不动），不要与批量补录混为一谈。`resolveAddValue()` 无估值时也标 estimated，否则债基永远按昨日净值成交。
 
 ## 刷新短路（数据不对先查这）
 1. `isUpdated` 粘性布尔陷阱（2026-09-15/16）：两处跳过条件改 `holdingNavIsCurrent(h)`，必须不传 today（默认自然日），不能用 `getProgressDateStr()`。**必须不传今天**——QDII 09:00 前恒 true 致不重拉。快路径须按进度条口径重算写回 `isUpdated`。

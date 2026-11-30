@@ -247,15 +247,11 @@ function accountRank(source?: string): number {
   return ACCOUNT_RANK[source] ?? RANK_OTHER
 }
 
-function todayChangeOf(h: any): number {
-  const v = parseFloat(h?.todayChange || '0')
-  return Number.isFinite(v) ? v : 0
-}
-
 /**
- * [WHAT] 星标列表重排：先按账户分组，组内按当日涨幅降序（与左侧 sortByChange 同口径），
- *       涨幅相同则兜底保留星标添加顺序
- * [EDGE] 星标了但不在持仓里的基金没有 source，统一归到「其他」组
+ * [WHAT] 星标列表重排：先按账户分组，组内按累计收益(addedGain)降序（与左侧持仓 sortByChange 同口径），
+ *       收益相同则兜底保留星标添加顺序
+ * [WHY] 持仓列已改为按 addedGain（真ROI=(现价-买价)/买价）排序，星标K线必须同步，否则左右顺序对不上
+ * [EDGE] 星标了但不在持仓里的基金没有 source，统一归到「其他」组；addedGain 从星标快照兜底
  */
 function sortStarredByAccount(codes: string[]): string[] {
   const holdings = new Map<string, any>(
@@ -263,7 +259,7 @@ function sortStarredByAccount(codes: string[]): string[] {
   )
   return codes
     .map((code, i) => {
-      // [FIX] 已删持仓的星标基金，用星标快照兜底取 source / 当日涨幅，分组排序不塌成「其他」
+      // [FIX] 已删持仓的星标基金，用星标快照兜底取 source / addedGain，分组排序不塌成「其他」
       const h = holdings.get(code) ?? getStarredFundMeta(code)
       return { code, i, h }
     })
@@ -271,8 +267,9 @@ function sortStarredByAccount(codes: string[]): string[] {
       const ra = accountRank(a.h?.source)
       const rb = accountRank(b.h?.source)
       if (ra !== rb) return ra - rb
-      const d = todayChangeOf(b.h) - todayChangeOf(a.h)
-      if (d !== 0) return d
+      const ga = typeof a.h?.addedGain === 'number' ? a.h.addedGain : -Infinity
+      const gb = typeof b.h?.addedGain === 'number' ? b.h.addedGain : -Infinity
+      if (gb !== ga) return gb - ga
       return a.i - b.i
     })
     .map(x => x.code)
@@ -430,13 +427,13 @@ function onStarredChanged() {
   loadRealtime()
 }
 
-// [WHAT] 持仓的「账户归属 + 当日涨幅」指纹
-// [WHY] 用户在别处改了某只基金的账户、或者估值刷新导致涨幅变化时，
+// [WHAT] 持仓的「账户归属 + 累计收益」指纹
+// [WHY] 用户在别处改了某只基金的账户、或者估值刷新导致 addedGain 变化时，
 //       排序要跟着变，否则会和左侧持仓列顺序对不上
-// [NOTE] 只取排序用到的三个字段，避免持仓任何字段变动都触发重排
+// [NOTE] 只取排序用到的两个字段，避免持仓任何字段变动都触发重排
 const orderSignature = computed(() =>
   (holdingStore.holdings || [])
-    .map(h => `${h.code}:${h.source || ''}:${todayChangeOf(h)}`)
+    .map(h => `${h.code}:${h.source || ''}:${h.addedGain ?? ''}`)
     .join('|')
 )
 watch(orderSignature, () => { refreshList(); syncStarMeta() })

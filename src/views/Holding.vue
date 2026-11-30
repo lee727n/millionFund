@@ -12,14 +12,20 @@ import { useAppUpdateStore } from '@/stores/appUpdate'
 import { APP_VERSION } from '@/config/version'
 import { searchFund } from '@/api/fund'
 import { fetchFundAccurateData } from '@/api/fundFast'
-import { resolveAddValue, createBuyTrade } from '@/composables/useFundTrade'
+import { resolveAddValue } from '@/composables/useFundTrade'
+import {
+  quoteFundPurchase,
+  commitFundPurchase,
+  commitHistoricalHolding,
+  type FundPurchaseQuote
+} from '@/composables/useFundPurchase'
 import { showConfirmDialog, showToast, showLoadingToast, closeToast } from 'vant'
 import { formatMoney, formatPercent, getChangeStatus } from '@/utils/format'
-import { saveHoldings, saveSourceFilter, getSourceFilter, getTrades, saveTrades, getTTrades, saveTTrades, getTradesByCode, removeTrade } from '@/utils/storage'
+import { saveHoldings, saveSourceFilter, getSourceFilter, getTrades, saveTrades, getTTrades, saveTTrades } from '@/utils/storage'
 import { isWeb, isMobile } from '@/utils/platform'
 import { getDCAPlans, isScheduledDay, getDcaTodaySync, isDcaCloudDoneToday } from '@/utils/dca'
 import { getCalendarDateStr } from '@/utils/navDate'
-import type { FundInfo, HoldingRecord } from '@/types/fund'
+import type { FundInfo } from '@/types/fund'
 import ScreenshotImport from '@/components/ScreenshotImport.vue'
 import AppUpdateDialog from '@/components/AppUpdateDialog.vue'
 // [WHAT] 备份/恢复（本地 + 云端）已抽成组件，与全景大屏共用同一套逻辑
@@ -57,11 +63,26 @@ const formData = ref({
 })
 
 // ========== 批量录入相关 ==========
+// [WHAT] 批量录入全部按「新买入」处理（调成本是 Detail/全景长按的独立功能，不在这里）。
+interface BatchPurchaseItem {
+  code: string
+  amount: string
+  /** 非今天买入时填写：实盘账户按昨日净值展示的持有收益 */
+  profit: string
+  /** 勾选=今天新买入（收益禁用、走估值+晚上重算）；不勾=前几天买的今天补录（走旧成本口径） */
+  isTodayBuy: boolean
+  sectors: string
+  name: string
+  source: string
+  isQDII: boolean
+  loading: boolean
+  error: string
+}
 const showBatchDialog = ref(false)
-const batchItems = ref([
-  { code: '', amount: '', profit: '', sectors: '', name: '', source: '', isQDII: false, loading: false, error: '' }
+const batchItems = ref<BatchPurchaseItem[]>([
+  { code: '', amount: '', profit: '', isTodayBuy: true, sectors: '', name: '', source: '', isQDII: false, loading: false, error: '' }
 ])
-const isBatchImporting = ref(false)
+const isBatchBuying = ref(false)
 
 
 
@@ -350,74 +371,45 @@ const calculatedShares = computed(() => {
 // 持仓天数改为基于服务器估值时自动计算，新增表单项为手工持有收益
 
 // [WHAT] 提交表单
+// [WHY] 单个添加和批量录入共用 commitFundPurchase，避免两处各自拼装持仓/交易又漂移回旧口径。
 async function submitForm() {
   if (!formData.value.code) {
     showToast('请选择基金')
     return
   }
-  if (!formData.value.amount || parseFloat(formData.value.amount) <= 0) {
+  const amount = parseFloat(formData.value.amount)
+  if (!(amount > 0)) {
     showToast('请输入有效的持仓金额')
     return
   }
-  // 持有收益为可选，若为空则视为 0
-  
-  const amount = parseFloat(formData.value.amount)
-  const addedShares = calculatedShares.value
-  const existing = holdingStore.getHoldingByCode(formData.value.code)
 
-  if (existing) {
-    // [FIX] 已存在持仓：按「加仓」语义累加份额，保留基础成本（buyNetValue/buyDate 不动）。
-    // [WHY] 之前这里对已有 code 也是直接 overwrite record（shares=buyNetValue=表单金额），
-    //       导致「删了加仓记录 → 重加」时把基础 7.11W 整个覆盖成 5W，总值对不上、买点也错。
-    //       现在重加 5W 会正确落在 7.11W 基础之上 → 12.11W，并额外建一笔今日买点（和加仓对话框一致）。
-    const src = formData.value.source || existing.source
-    const updated: HoldingRecord = {
-      ...existing,
-      shares: (existing.shares || 0) + addedShares,
-      source: src,
-      isQDII: formData.value.isQDII ?? existing.isQDII
-    }
-    await holdingStore.addOrUpdateHolding(updated)
-  } else {
-    const record: HoldingRecord = {
-      code: formData.value.code,
-      name: formData.value.name,
-      buyNetValue: currentNetValue.value,
-      shares: addedShares,
-      buyDate: new Date().toISOString().split('T')[0],
-      holdingDays: 0,
-      source: formData.value.source,
-      isQDII: formData.value.isQDII,
-      createdAt: Date.now()
-    }
-    await holdingStore.addOrUpdateHolding(record)
-
-    // [FIX] 全新添加（此前无持仓，常见于「删除持仓后又重加」）时，清掉上一轮删除持仓遗留的孤儿买入交易，
-    //       否则 removeHolding 不级联删交易 → 重加会出现重复买点（如 9.18 + 9.21 两个点都画在星标K线）。
-    //       定投(auto_invest) 同样是买入记录，一并清掉，否则重加后残留孤儿定投单。
-    getTradesByCode(formData.value.code)
-      .filter(t => t.type === 'buy' || t.type === 'auto_invest')
-      .forEach(t => removeTrade(t.id))
-  }
-
-  // [FIX] 创建交易记录，K线图上标记买入点（首加 / 加仓都建一笔 buy 交易，已存在则额外加一笔，和加仓对话框一致）
-  // [WHAT] estimated 由 selectFund 按「净值是否已更新」决定：未更新用估值算份额，
-  //        晚上净值公布后由 updateTradesByCode 用正式净值重算份额。
-  createBuyTrade({
+  // [WHAT] 报价来自 selectFund 已经取好的结果；买点固定今天。
+  //       净值未更新时 estimated=true，交易记录会标「估」，晚上净值公布后自动重算份额。
+  const quote: FundPurchaseQuote = {
     code: formData.value.code,
     name: formData.value.name,
-    date: new Date().toISOString().split('T')[0],
-    amount,
     netValue: currentNetValue.value,
-    shares: addedShares,
     estimated: addEstimated.value,
-    source: formData.value.source
-  })
+    buyDate: getCalendarDateStr()
+  }
 
-  console.log('[添加基金] 最新净值:', currentNetValue.value, '本次新增份额:', addedShares, '估值单:', addEstimated.value)
-  showToast(isEditing.value ? '修改成功' : '添加成功')
-  showAddDialog.value = false
-  resetForm()
+  try {
+    const { shares } = await commitFundPurchase({
+      code: formData.value.code,
+      name: formData.value.name,
+      amount,
+      source: formData.value.source,
+      isQDII: formData.value.isQDII,
+      quote
+    })
+    console.log('[添加基金] 成交价:', currentNetValue.value, '本次新增份额:', shares, '估值单:', addEstimated.value)
+    showToast(isEditing.value ? '修改成功' : '添加成功')
+    showAddDialog.value = false
+    resetForm()
+  } catch (e) {
+    console.error('[添加基金] 添加失败:', e)
+    showToast('添加失败，请重试')
+  }
 }
 
 // ========== 调整成本功能 ==========
@@ -542,14 +534,14 @@ const sourceOptions = [
 // [WHAT] 打开批量录入弹窗
 function openBatchDialog() {
   batchItems.value = [
-    { code: '', amount: '', profit: '', sectors: '', name: '', source: '', isQDII: false, loading: false, error: '' }
+    { code: '', amount: '', profit: '', isTodayBuy: true, sectors: '', name: '', source: '', isQDII: false, loading: false, error: '' }
   ]
   showBatchDialog.value = true
 }
 
 function addBatchItem() {
   batchItems.value.push({
-    code: '', amount: '', profit: '', sectors: '', name: '', source: '', isQDII: false, loading: false, error: ''
+    code: '', amount: '', profit: '', isTodayBuy: true, sectors: '', name: '', source: '', isQDII: false, loading: false, error: ''
   })
 }
 
@@ -590,175 +582,82 @@ async function fetchBatchFundInfo(index: number) {
   }
 }
 
-// [WHAT] 批量导入基金
-async function batchImport() {
-  // 验证输入
-  const validItems = batchItems.value.filter(item => {
-    return item.code && item.amount && !isNaN(parseFloat(item.amount))
-  })
-  
-  if (validItems.length === 0) {
+// [WHAT] 批量录入基金：每行按「今天买入」勾选框二选一
+// - 勾选：今天新买入，走 quoteFundPurchase + commitFundPurchase（今天买点、盘中估值、晚上重算）
+// - 不勾：前几天买的今天补录，走 commitHistoricalHolding（昨日 nav、navDate 买点、收益调成本、不动现金）
+async function batchBuy() {
+  const validIndices = batchItems.value
+    .map((item, index) => (item.code && parseFloat(item.amount) > 0 ? index : -1))
+    .filter(index => index !== -1)
+
+  if (validIndices.length === 0) {
     showToast('请至少输入一条有效的基金信息')
     return
   }
-  
-  isBatchImporting.value = true
-  showLoadingToast({ message: '导入中...', forbidClick: true })
-  
+
+  isBatchBuying.value = true
+  showLoadingToast({ message: '录入中...', forbidClick: true })
+
   try {
-    const validIndices = batchItems.value.map((item, index) => {
-      return item.code && item.amount && !isNaN(parseFloat(item.amount)) ? index : -1
-    }).filter(index => index !== -1)
-    
-    console.log('有效录入项索引:', validIndices)
-    
-    const results = []
-    
+    const results: (string | null)[] = []
+
     for (const index of validIndices) {
       const item = batchItems.value[index]
-      
       batchItems.value[index].loading = true
       batchItems.value[index].error = ''
 
       try {
-        console.log('开始处理基金:', item.code)
+        if (item.isTodayBuy) {
+          // [WHAT] 今天买入：取价与建单都走 useFundPurchase，与单个添加/加仓完全同口径。
+          const quote = await quoteFundPurchase(item.code, item.isQDII, true)
+          if (item.name) quote.name = item.name
+          batchItems.value[index].name = quote.name
 
-        if (holdingStore.hasHolding(item.code)) {
-          batchItems.value[index].error = '该基金已存在，无需重复添加'
-          console.log('基金已存在:', item.code)
-          results.push(null)
-          continue
+          const { shares } = await commitFundPurchase({
+            code: item.code,
+            name: quote.name,
+            amount: parseFloat(item.amount),
+            source: item.source,
+            isQDII: item.isQDII,
+            sectors: item.sectors,
+            quote
+          })
+          console.log('[批量-今天买入] 成功:', item.code, '成交价:', quote.netValue, '估值单:', quote.estimated, '份额:', shares.toFixed(4))
+        } else {
+          // [WHAT] 非今天买入：前几天已买、今天才补录，按实盘昨日净值 + 持有收益反推成本。
+          const { shares, buyNetValue, navDate, name } = await commitHistoricalHolding({
+            code: item.code,
+            amount: parseFloat(item.amount),
+            profit: parseFloat(item.profit) || 0,
+            name: item.name,
+            source: item.source,
+            isQDII: item.isQDII,
+            sectors: item.sectors
+          })
+          batchItems.value[index].name = name
+          console.log('[批量-历史补录] 成功:', item.code, '净值日期:', navDate, '成本净值:', buyNetValue, '份额:', shares.toFixed(4))
         }
-
-        // [FIX] 直接使用item.code和item.name，不再调用searchFund
-        // 避免searchFund返回错误的基金信息
-        let fundCode = item.code
-        let fundName = item.name
-
-        // [FIX] 如果item.name不存在（用户没有等待blur事件），则重新获取基金信息
-        if (!fundName) {
-          const fundInfo = await fetchFundAccurateData(item.code, item.isQDII)
-          if (fundInfo && fundInfo.name) {
-            fundName = fundInfo.name
-            batchItems.value[index].name = fundName
-          } else {
-            batchItems.value[index].error = '基金不存在'
-            console.log('基金不存在:', item.code)
-            results.push(null)
-            continue
-          }
-        }
-
-        console.log('找到基金:', fundName)
-
-        // [WHAT] 批量导入 = 导入「实盘账户已有持仓」（有市值、有盈亏），与单加/加仓不同：
-        //       用实际已公布的净值（accurateData.nav）算成本与份额，买点画在净值对应的交易日——
-        //       盘中导入（净值未更新）→ 用昨天净值、买点画上一交易日；净值更新后导入 → 用今天净值、买点画今天。
-        //       不标记 estimated（不是盘中估值下单），晚上也不会被 getTodayFirstBuyCorrection 重算，历史盈亏得以保留。
-        //       （这是与「今天新买」逻辑的本质区别：后者用盘中估值、买点画今天、晚上重算为净值。）
-        let accurateData: any = null
-        try {
-          // [FIX] 使用 fetchFundAccurateData 获取净值/估值，与刷新时保持一致
-          accurateData = await fetchFundAccurateData(fundCode, item.isQDII)
-        } catch (error) {
-          console.error('获取净值失败，使用默认值:', error)
-        }
-
-        // 买价 = 实际已公布净值（兜底 1 防除零）；buyDate = 该净值对应日期（上一交易日 / 今日）
-        const buyPrice = (accurateData && accurateData.nav > 0) ? accurateData.nav : 1
-        const navDate = accurateData?.navDate || ''
-        const estimated = false
-        if (accurateData) {
-          console.log(`[批量导入] ${fundCode}: 净值 ${buyPrice} (净值日期: ${navDate})`)
-        }
-
-        const marketValue = parseFloat(item.amount)  // 持仓市值
-        const profit = parseFloat(item.profit) || 0   // 盈亏
-
-        // 份额 = 持仓市值 / 净值（实际已公布净值）
-        const shares = marketValue / buyPrice
-
-        // 买入净值（成本基数）：成本 = 持仓市值 - 盈亏；成本基数 = 成本 / 份额
-        let buyNetValue = buyPrice
-        if (profit !== 0 && shares > 0) {
-          buyNetValue = (marketValue - profit) / shares
-        }
-
-        // [DEBUG] 详细打印计算过程
-        console.log(`========== [批量导入-计算过程] ${fundCode} ==========`)
-        console.log(`持仓金额 (marketValue): ${marketValue}`)
-        console.log(`持仓收益 (profit): ${profit}`)
-        console.log(`净值 (buyPrice): ${buyPrice} (净值日期: ${navDate})`)
-        console.log(`--- 份额计算 ---`)
-        console.log(`  份额 (shares) = 持仓市值 / 净值 = ${marketValue} / ${buyPrice} = ${shares}`)
-        console.log(`--- 买入净值计算 ---`)
-        console.log(`  成本 = 持仓市值 - 持仓收益 = ${marketValue} - ${profit} = ${marketValue - profit}`)
-        console.log(`  买入净值 (buyNetValue) = 成本 / 份额 = (${marketValue} - ${profit}) / ${shares} = ${buyNetValue}`)
-        console.log(`=============================================`)
-
-        // [NOTE] 导入时不计算当前收益，保持买入净值不变
-        // 当前收益会在持仓列表中根据最新净值自动计算
-        // 持有收益 = (当前净值 - 买入净值) × 份额
-
-        const industrySectors = item.sectors?.trim() || undefined
-
-        // 批量导入：买点画在净值对应交易日（navDate），保留历史盈亏
-        const record: HoldingRecord = {
-          code: fundCode,
-          name: fundName,
-          buyNetValue: buyNetValue,
-          shares: shares,
-          buyDate: navDate,
-          holdingDays: 0,
-          industrySectors: industrySectors,
-          source: item.source,
-          isQDII: item.isQDII,
-          createdAt: Date.now()
-        }
-
-        console.log('构建记录:', record)
-        await holdingStore.addOrUpdateHolding(record)
-
-        // 创建交易记录，K线图上标记买入点（统一走 useFundTrade.createBuyTrade）
-        const cost = marketValue - profit
-        createBuyTrade({
-          code: fundCode,
-          name: fundName,
-          date: navDate, // 买点画在净值对应交易日
-          amount: cost,
-          netValue: buyNetValue,
-          shares: shares,
-          estimated, // 批量导入用实际净值，不标 estimated
-          source: item.source,
-          adjustCash: false // [WHAT] 批量导入是历史/存量数据迁移，不动现金余额
-        })
-
-        console.log('[批量导入] 添加成功:', fundCode, '净值:', buyPrice, '份额:', shares.toFixed(4))
-        results.push(fundCode)
+        results.push(item.code)
       } catch (error) {
-        batchItems.value[index].error = '导入失败'
-        console.error('批量导入失败:', error)
+        batchItems.value[index].error = error instanceof Error ? error.message : '录入失败'
+        console.error('[批量录入] 失败:', error)
         results.push(null)
       } finally {
         batchItems.value[index].loading = false
       }
-      
-      await new Promise(resolve => setTimeout(resolve, 300))
     }
-    
-    // 统计成功导入的数量
+
     const successCount = results.filter(Boolean).length
     if (successCount > 0) {
-      showToast(`成功导入 ${successCount} 只基金`)
-      // 刷新持仓列表
+      showToast(`成功录入 ${successCount} 条`)
       await holdingStore.refreshEstimates()
       showBatchDialog.value = false
     } else {
-      showToast('导入失败，请检查基金代码')
+      showToast('录入失败，请检查基金代码')
     }
   } finally {
     closeToast()
-    isBatchImporting.value = false
+    isBatchBuying.value = false
   }
 }
 
@@ -1254,7 +1153,7 @@ async function refreshHoldingsCache() {
         <div class="dialog-content">
           <div class="batch-tip">
             <van-icon name="info-o" />
-            <span>请输入基金代码、持仓金额和持有收益，系统会自动查询基金信息</span>
+            <span>勾选「今天买入」走新买入（估值+晚上重算）；不勾选则填持有收益，按实盘昨日净值补录存量持仓</span>
           </div>
 
           <div class="batch-list">
@@ -1289,24 +1188,31 @@ async function refreshHoldingsCache() {
                   {{ item.error }}
                 </div>
 
+                <div class="form-item batch-today-row">
+                  <van-checkbox v-model="item.isTodayBuy" :disabled="item.loading">今天买入</van-checkbox>
+                  <span class="batch-mode-hint">
+                    {{ item.isTodayBuy ? '收益不可填，盘中用估值，晚上重算' : '前几天买的今天补录，可填持有收益' }}
+                  </span>
+                </div>
+
                 <van-field
                   v-model="item.amount"
                   type="number"
                   inputmode="decimal"
-                  label="持仓金额"
-                  placeholder="请输入持仓金额（元）"
+                  :label="item.isTodayBuy ? '买入金额' : '持仓金额'"
+                  :placeholder="item.isTodayBuy ? '请输入买入金额（元）' : '请输入持仓金额（元）'"
                   :disabled="item.loading"
                 />
-                
+
                 <van-field
                   v-model="item.profit"
                   type="number"
                   inputmode="decimal"
                   label="持有收益"
-                  placeholder="请输入持有收益（元），可留空"
-                  :disabled="item.loading"
+                  placeholder="非今天买入时可填（元）"
+                  :disabled="item.loading || item.isTodayBuy"
                 />
-                
+
                 <van-field
                   v-model="item.sectors"
                   type="text"
@@ -1360,11 +1266,11 @@ async function refreshHoldingsCache() {
           <van-button 
             block 
             type="primary" 
-            @click="batchImport"
-            :loading="isBatchImporting"
-            :disabled="isBatchImporting"
+            @click="batchBuy"
+            :loading="isBatchBuying"
+            :disabled="isBatchBuying"
           >
-            批量导入
+            批量录入
           </van-button>
         </div>
       </div>
@@ -2526,6 +2432,19 @@ async function refreshHoldingsCache() {
   font-size: 13px;
   color: var(--color-primary);
   line-height: 1.5;
+}
+
+/* 「今天买入」勾选：决定走估值新单还是昨日净值成本补录 */
+.batch-today-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 16px 4px;
+}
+.batch-mode-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.4;
 }
 
 .batch-list {

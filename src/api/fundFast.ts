@@ -350,7 +350,7 @@ export async function fetchFundEstimateFast(code: string, forceRefresh: boolean 
     const cachedName = cache.get<string>(nameCacheKey)
 
     // [FIX] 传递 forceRefresh 确保获取最新净值作为计算基准
-    const historyResult = await fetchNetValueHistoryFast(code, 1, forceRefresh)
+    const historyResult = await fetchNetValueHistoryFast(code, 2, forceRefresh)
     const latestRecord = historyResult.records.length > 0 ? historyResult.records[0] : null
     const prevNav = latestRecord ? latestRecord.netValue : 0
     const prevNavDate = latestRecord ? latestRecord.date : ''
@@ -563,7 +563,37 @@ async function fetchOfficialFundEstimate(code: string): Promise<FundEstimate | n
  * @param days 获取最近N天的数据
  * @param forceRefresh 是否强制刷新（忽略缓存）
  */
-export async function fetchNetValueHistoryFast(code: string, days = 30, forceRefresh = false): Promise<{ records: NetValueRecord[], fundName: string }> {
+type NetValueHistoryResult = { records: NetValueRecord[], fundName: string }
+
+// [FIX] 同一基金、同一 days 的并发调用共享一个 Promise，避免估值函数与上层各下载一次 pingzhongdata
+const netValuePending = new Map<string, Promise<NetValueHistoryResult>>()
+// [FIX] 记录最近一次成功结果及其覆盖天数：18 点后当天净值未发布时，也不应每秒穿透日期校验重复下载
+const NET_VALUE_RECENT_TTL = 90 * 1000
+
+export async function fetchNetValueHistoryFast(code: string, days = 30, forceRefresh = false): Promise<NetValueHistoryResult> {
+  const requestKey = `${code}_${days}`
+  const recentKey = `netvalue_recent_${code}`
+
+  if (!forceRefresh) {
+    const recent = cache.get<{ days: number, result: NetValueHistoryResult }>(recentKey)
+    if (recent && recent.days >= days) {
+      return {
+        records: recent.result.records.slice(0, days),
+        fundName: recent.result.fundName
+      }
+    }
+    const pending = netValuePending.get(requestKey)
+    if (pending) return pending
+  }
+
+  const task = doFetchNetValueHistoryFast(code, days, forceRefresh).finally(() => {
+    if (netValuePending.get(requestKey) === task) netValuePending.delete(requestKey)
+  })
+  netValuePending.set(requestKey, task)
+  return task
+}
+
+async function doFetchNetValueHistoryFast(code: string, days = 30, forceRefresh = false): Promise<NetValueHistoryResult> {
   const cacheKey = `netvalue_${code}_${days}`
 
   // 如果强制刷新，直接跳过缓存
@@ -663,9 +693,11 @@ export async function fetchNetValueHistoryFast(code: string, days = 30, forceRef
 
         records.reverse()
 
-        cache.set(cacheKey, { records, fundName }, CACHE_TTL.NET_VALUE)
-        persistCache.set(cacheKey, { records, fundName })
-        resolve({ records, fundName })
+        const result = { records, fundName }
+        cache.set(cacheKey, result, CACHE_TTL.NET_VALUE)
+        persistCache.set(cacheKey, result)
+        cache.set(`netvalue_recent_${code}`, { days, result }, NET_VALUE_RECENT_TTL)
+        resolve(result)
       } catch (err) {
         resolve({ records: [], fundName: '' })
       }
@@ -760,7 +792,27 @@ export interface HoldingStock {
   market?: string
 }
 
+// [FIX] 同一只基金的持仓解析做在途去重。
+// [WHY] 估值刷新、自选页、全景页会同时问同一只基金的重仓股；旧代码每处各跑一整条
+//       「JSONP→pingzhongdata→行情」链路，叠加下面的默认占比重试循环就成了请求风暴。
+const topHoldingsPending = new Map<string, Promise<HoldingStock[]>>()
+
+// [WHAT] 默认占比（15%/13.5%/12%…）只是拿不到真实权重时的降级值，重试要有冷却时间
+const DEFAULT_HOLDINGS_RETRY_MS = 30 * 60 * 1000
+
 export async function fetchTopHoldings(code: string, forceRefresh: boolean = false): Promise<HoldingStock[]> {
+  if (!forceRefresh) {
+    const pending = topHoldingsPending.get(code)
+    if (pending) return pending
+  }
+  const task = doFetchTopHoldings(code, forceRefresh).finally(() => {
+    if (topHoldingsPending.get(code) === task) topHoldingsPending.delete(code)
+  })
+  topHoldingsPending.set(code, task)
+  return task
+}
+
+async function doFetchTopHoldings(code: string, forceRefresh: boolean = false): Promise<HoldingStock[]> {
   const cacheKey = `topholdings_${code}`
 
   // 如果强制刷新，只清除内存缓存，保留持久化缓存
@@ -774,8 +826,21 @@ export async function fetchTopHoldings(code: string, forceRefresh: boolean = fal
   if (persisted && persisted.length > 0) {
     const hasDefaultWeights = persisted.some(h => /^(15\.0|13\.5|12\.0|10\.5|9\.0|7\.5|6\.0|4\.5|3\.0|1\.5)%$/.test(h.weight))
     if (hasDefaultWeights) {
-      console.log(`[fetchTopHoldings] ${code} - 缓存为默认占比，重新从API获取...`)
-      localStorage.removeItem(`fund_topholdings_persist_${code}`)
+      // [FIX] 旧逻辑每次看到默认占比就删缓存重拉；真实权重接口一直失败时会
+      //       「删→降级默认→写回→下次再删」无限循环，线上 30 秒跑了 231 个请求。
+      //       改成 30 分钟冷却：冷却期内直接用缓存，收到真实权重立即清除标记。
+      const retryMarkKey = `topholdings_default_at_${code}`
+      const lastTry = Number(persistCache.get<number>(retryMarkKey) || 0)
+      if (Date.now() - lastTry < DEFAULT_HOLDINGS_RETRY_MS) {
+        console.log(`[fetchTopHoldings] ${code} - 默认占比未到重试时间，复用缓存（避免请求风暴）`)
+        const holdings = persisted.map(h => ({ ...h, change: null }))
+        const needQuotes = holdings.filter(h => h.market)
+        if (needQuotes.length > 0) await fetchStockQuotes(needQuotes)
+        return holdings
+      }
+      console.log(`[fetchTopHoldings] ${code} - 默认占比已冷却，重新从API获取...`)
+      persistCache.set(retryMarkKey, Date.now())
+      persistCache.delete(`topholdings_persist_${code}`)
     } else {
       console.log(`[fetchTopHoldings] ${code} - 使用缓存持仓数据，仅更新股票价格...`)
       const holdings = persisted.map(h => ({ ...h, change: null }))
@@ -792,6 +857,8 @@ export async function fetchTopHoldings(code: string, forceRefresh: boolean = fal
   const holdingsFromApi = await fetchTopHoldingsFromApi(code)
   if (holdingsFromApi.length > 0) {
     console.log(`[fetchTopHoldings] ${code} - 从网页解析成功，获取${holdingsFromApi.length}只股票`)
+    // [FIX] 拿到真实权重就撤销默认占比重试标记，恢复正常的持久缓存路径
+    persistCache.delete(`topholdings_default_at_${code}`)
     persistCache.set(`topholdings_persist_${code}`, holdingsFromApi)
     const needQuotes = holdingsFromApi.filter(h => h.market)
     if (needQuotes.length > 0) {
@@ -1045,6 +1112,8 @@ export async function fetchTopHoldings(code: string, forceRefresh: boolean = fal
 
   const persistCacheKey = `topholdings_persist_${code}`
   persistCache.set(persistCacheKey, holdings.map(h => ({ ...h })))
+  // [FIX] fallback 出来的递减占比是降级值，打上标记让下次调用走冷却，不再无限重拉
+  persistCache.set(`topholdings_default_at_${code}`, Date.now())
   cache.set(cacheKey, holdings, CACHE_TTL.NET_VALUE)
   return holdings
 }
@@ -1052,14 +1121,64 @@ export async function fetchTopHoldings(code: string, forceRefresh: boolean = fal
 // [WHAT] 通过 fetch 请求基金持仓页面，解析 HTML 获取重仓股真实占比
 // [WHY] pingzhongdata 的 Data_StockPosition 不存在，FundArchivesDatas.aspx 被CORS拦截
 //       只能通过 fetch + DOMParser 解析页面 HTML 获取真实占比
+// [FIX] 线上为纯静态部署、没有 vite 代理，直接 fetch 东财页面必被 CORS 拦截，
+//       会一路回退到 pingzhongdata 的默认递减占比（15%/13.5%/12%…），估值严重失真。
+//       非 DEV（线上/App）改走允许跨域的东财移动端持仓接口。
+
+/**
+ * [WHAT] 非 DEV 环境通过东财移动端公开接口获取真实重仓权重。
+ * [WHY] FundArchivesDatas.aspx 会校验 Referer，第三方站点（含 no-referrer）均返回 404；
+ *       该移动端接口明确返回 Access-Control-Allow-Origin: *，静态站点可直接 fetch。
+ */
+async function fetchHoldingsFromMobileApi(code: string): Promise<HoldingStock[]> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 10000)
+  try {
+    const url = `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNInverstPosition?FCODE=${code}&deviceid=1&plat=Web&product=EFund&version=6.2.8`
+    const response = await fetch(url, { signal: controller.signal })
+    if (!response.ok) return []
+    const data = await response.json()
+    const stocks = data?.Datas?.fundStocks
+    if (!Array.isArray(stocks)) return []
+
+    return stocks.slice(0, 10).map((item: any) => {
+      const stockCode = String(item.GPDM || '')
+      const exchange = String(item.NEWTEXCH || item.TEXCH || '')
+      let market = ''
+      if (exchange === '116' || /^\d{5}$/.test(stockCode)) market = 'hk'
+      else if (['105', '106', '107'].includes(exchange) || /^[A-Z]{1,6}$/.test(stockCode)) market = 'us'
+      else if (/^\d{6}$/.test(stockCode)) {
+        market = stockCode.startsWith('6') || stockCode.startsWith('9')
+          ? 'sh'
+          : (stockCode.startsWith('4') || stockCode.startsWith('8') ? 'bj' : 'sz')
+      }
+      return {
+        code: stockCode,
+        name: String(item.GPJC || ''),
+        weight: `${item.JZBL || 0}%`,
+        change: null,
+        market
+      }
+    }).filter((item: HoldingStock) => item.code && item.name && Number(item.weight.replace('%', '')) > 0)
+  } catch {
+    return []
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 async function fetchTopHoldingsFromApi(code: string): Promise<HoldingStock[]> {
   try {
+    // [FIX] 线上无代理且 FundArchivesDatas 会拒绝第三方 Referer，改用允许 CORS 的移动端接口
+    if (!import.meta.env.DEV) {
+      const parsed = await fetchHoldingsFromMobileApi(code)
+      console.log(`[fetchTopHoldingsFromApi] ${code} - 移动端接口解析结果: ${parsed.length}只股票`, parsed.map(h => `${h.name}(${h.code}) ${h.weight}`).join(', '))
+      return parsed
+    }
+
     console.log(`[fetchTopHoldingsFromApi] ${code} - 通过fetch获取持仓页面...`)
 
-    const isDev = import.meta.env.DEV
-    const url = `https://fund.eastmoney.com/${code}.html`
-    const fetchUrl = isDev ? `/fund-detail/${code}.html` : url
+    const fetchUrl = `/fund-detail/${code}.html`
 
     console.log(`[fetchTopHoldingsFromApi] ${code} - 请求URL: ${fetchUrl}`)
 
@@ -1184,10 +1303,30 @@ async function fetchTopHoldingsFromApi(code: string): Promise<HoldingStock[]> {
   }
 }
 
+// [FIX] 重仓股行情短缓存：同一只股票会同时出现在多只基金的十大重仓里，
+//       旧代码每次估值刷新都给每只基金重新请求一遍全部股票，请求量按基金数翻倍。
+const stockQuoteCache = new Map<string, { change: number | null; name: string; ts: number }>()
+const STOCK_QUOTE_TTL = 30_000
+
+/** 命中短缓存则回填行情，返回 true 表示无需再发请求 */
+function fillQuoteFromCache(h: HoldingStock): boolean {
+  const cached = stockQuoteCache.get(`${h.market}:${h.code}`)
+  if (!cached || Date.now() - cached.ts > STOCK_QUOTE_TTL) return false
+  if (cached.name && !h.name) h.name = cached.name
+  if (cached.change !== null) h.change = cached.change
+  return true
+}
+
+function rememberQuote(h: HoldingStock): void {
+  if (h.change === null || h.change === undefined || isNaN(h.change)) return
+  stockQuoteCache.set(`${h.market}:${h.code}`, { change: h.change, name: h.name, ts: Date.now() })
+}
+
 async function fetchStockQuotes(holdings: HoldingStock[]) {
-  const cnHoldings = holdings.filter(h => ['sh', 'sz', 'bj'].includes(h.market || '') && !h.change)
-  const hkHoldings = holdings.filter(h => h.market === 'hk' && !h.change)
-  const usHoldings = holdings.filter(h => h.market === 'us' && !h.change)
+  const pending = holdings.filter(h => !fillQuoteFromCache(h))
+  const cnHoldings = pending.filter(h => ['sh', 'sz', 'bj'].includes(h.market || ''))
+  const hkHoldings = pending.filter(h => h.market === 'hk')
+  const usHoldings = pending.filter(h => h.market === 'us')
 
   await Promise.all([
     fetchCNStockQuotes(cnHoldings),
@@ -1229,6 +1368,7 @@ async function fetchCNStockQuotes(holdings: HoldingStock[]) {
           }
           if (parts.length > 5) {
             h.change = parseFloat(parts[5])
+            rememberQuote(h)
           }
         }
       })
@@ -1262,6 +1402,7 @@ async function fetchHKStockQuotes(holdings: HoldingStock[]) {
           }
           if (parts.length > 5) {
             h.change = parseFloat(parts[5])
+            rememberQuote(h)
           }
         }
       })
@@ -1293,6 +1434,7 @@ async function fetchHKQuotesViaEastmoney(holdings: HoldingStock[]) {
         if (h) {
           if (!h.name) h.name = item.f14
           h.change = item.f3 || 0
+          rememberQuote(h)
         }
       })
     }
@@ -1318,6 +1460,7 @@ async function fetchUSStockQuotes(holdings: HoldingStock[]) {
           }
           if (parts.length > 5) {
             h.change = parseFloat(parts[5])
+            rememberQuote(h)
           }
         }
       })
@@ -1350,6 +1493,7 @@ async function fetchUSQuotesViaEastmoney(holdings: HoldingStock[]) {
         if (h) {
           if (!h.name) h.name = item.f14
           h.change = item.f3 || 0
+          rememberQuote(h)
         }
       })
     }

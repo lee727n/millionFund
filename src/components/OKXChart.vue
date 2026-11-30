@@ -6,6 +6,7 @@
 import { ref, onMounted, onUnmounted, onActivated, watch, computed, nextTick } from 'vue'
 import { fetchSimpleKLineData, calculatePeriodReturns, clearFundCache, fetchHS300History, type SimpleKLineData, type PeriodReturn } from '@/api/fundFast'
 import { useThemeStore } from '@/stores/theme'
+import { drawChartTooltip, buildCostDiffLine, type TooltipLine, type TooltipStyle } from '@/utils/chartTooltip'
 import { isTradingTime } from '@/api/tiantianApi'
 import type { TradeRecord, TTradeRecord } from '@/types/fund'
 
@@ -1405,7 +1406,7 @@ function drawTradeMarkers(
     ctx.fillText('多', lx + lw, ly - 3)
   }
 
-  // 绘制悬停提示
+  // 绘制悬停提示（交易点，第三行「净值」改为「本差：±x%」）
   if (hoveredTrade && mousePos.value) {
     const trade = hoveredTrade
     const pointIndex = findDateIndex(data, trade.date)
@@ -1425,55 +1426,31 @@ function drawTradeMarkers(
       : (filteredData.value[filteredData.value.length - 1]?.value ?? 0)
     const gainPct = base > 0 ? ((latestValue - base) / base) * 100 : 0
 
-    // 提示框内容
-    const lines = [
-      `${isBuy ? '📈 加仓' : '📉 减仓'} ${trade.date}`,
-      `金额: ${trade.amount.toFixed(2)} 元`,
-      `净值: ${trade.netValue.toFixed(4)}`,
-      `涨幅: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%`
+    const costLine = buildCostDiffLine(trade.netValue, props.costNavValue, colors.upColor, colors.downColor)
+    const lines: TooltipLine[] = [
+      { text: `${isBuy ? '📈 加仓' : '📉 减仓'} ${trade.date}` },
+      { text: `金额: ${trade.amount.toFixed(2)} 元` },
+      costLine ?? { text: `净值: ${trade.netValue.toFixed(4)}` },
+      {
+        text: `涨幅: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%`,
+        color: gainPct >= 0 ? colors.upColor : colors.downColor,
+      },
     ]
 
-    // 测量提示框尺寸
-    ctx.font = '12px Arial'
-    const maxWidth = Math.max(...lines.map(l => ctx.measureText(l).width))
-    const boxWidth = maxWidth + 16
-    const lineHeight = 18
-    const boxHeight = lines.length * lineHeight + 12
-
-    // 确定提示框位置（避免超出边界）
-    let boxX = x + 12
-    let boxY = y - boxHeight - 10
-    if (boxX + boxWidth > width) boxX = x - boxWidth - 12
-    if (boxY < padding.top) boxY = y + 12
-
-    // 绘制提示框背景
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.85)'
-    ctx.beginPath()
-    ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 6)
-    ctx.fill()
-
-    // 绘制提示框边框
-    ctx.strokeStyle = isBuy ? getBuyAmountColor(trade.amount, buyMin, buyMax) : '#0ecb81'
-    ctx.lineWidth = 1
-    ctx.stroke()
-
-    // 绘制提示文字
-    ctx.textAlign = 'left'
-    ctx.font = '12px Arial'
-    lines.forEach((line, i) => {
-      // [WHAT] 涨幅按涨跌染色，与星标K线(MiniKLineChart)及累计收益率线一致
-      if (line.startsWith('涨幅')) {
-        const m = line.match(/-?\d+(?:\.\d+)?/)
-        const v = m ? parseFloat(m[0]) : 0
-        ctx.fillStyle = v >= 0 ? colors.upColor : colors.downColor
-      } else {
-        ctx.fillStyle = '#ffffff'
-      }
-      ctx.fillText(line, boxX + 8, boxY + 20 + i * lineHeight)
-    })
+    // [SHARED] 统一走公共 tooltip 绘制（与星标K线同一套测量/定位/染色）
+    const style: TooltipStyle = {
+      borderColor: isBuy ? getBuyAmountColor(trade.amount, buyMin, buyMax) : '#0ecb81',
+      fontSize: 12,
+      lineHeight: 18,
+      paddingX: 8,
+      cornerRadius: 6,
+    }
+    drawChartTooltip(ctx, lines, { x, y }, {
+      width, height, top: padding.top, right: padding.right, bottom: padding.bottom, left: padding.left,
+    }, style)
   }
 
-  // [WHY] T交易紫色点悬停提示：显示买入/卖出详情和做T盈亏
+  // [WHY] T交易紫色点悬停提示：显示买入/卖出详情和做T盈亏（第三行「净值」改「本差」）
   if (hoveredTTrade && mousePos.value) {
     const t = hoveredTTrade
     const isBuy = hoveredTTradeType === 'buy'
@@ -1484,54 +1461,28 @@ function drawTradeMarkers(
     const x = toX(pointIndex)
     const y = toY(valueGetter(data[pointIndex]!))
     const isProfit = t.profit >= 0
-
-    // 提示框内容
-    const lines = [
-      `${isBuy ? '🟣 做T买入' : '🟣 做T卖出'} ${pointDate}`,
-      `金额: ${(isBuy ? t.buyAmount : t.sellAmount).toFixed(2)} 元`,
-      `净值: ${(isBuy ? t.buyNetValue : t.sellNetValue).toFixed(4)}`,
-      `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`,
-      `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`,
-      `持有天数: ${t.holdingDays} 天`
+    const pointNav = isBuy ? t.buyNetValue : t.sellNetValue
+    const costLine = buildCostDiffLine(pointNav, props.costNavValue, colors.upColor, colors.downColor)
+    const lines: TooltipLine[] = [
+      { text: `${isBuy ? '🟣 做T买入' : '🟣 做T卖出'} ${pointDate}` },
+      { text: `金额: ${(isBuy ? t.buyAmount : t.sellAmount).toFixed(2)} 元` },
+      costLine ?? { text: `净值: ${pointNav.toFixed(4)}` },
+      { text: `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`, color: isProfit ? '#22c55e' : '#ef4444' },
+      { text: `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`, color: isProfit ? '#22c55e' : '#ef4444' },
+      { text: `持有天数: ${t.holdingDays} 天` },
     ]
 
-    // 测量提示框尺寸
-    ctx.font = '12px Arial'
-    const maxWidth = Math.max(...lines.map(l => ctx.measureText(l).width))
-    const boxWidth = maxWidth + 16
-    const lineHeight = 18
-    const boxHeight = lines.length * lineHeight + 12
-
-    // 确定提示框位置（避免超出边界）
-    let boxX = x + 12
-    let boxY = y - boxHeight - 10
-    if (boxX + boxWidth > width) boxX = x - boxWidth - 12
-    if (boxY < padding.top) boxY = y + 12
-
-    // 绘制提示框背景
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.85)'
-    ctx.beginPath()
-    ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 6)
-    ctx.fill()
-
-    // 绘制提示框边框（紫色）
-    ctx.strokeStyle = '#8b5cf6'
-    ctx.lineWidth = 1
-    ctx.stroke()
-
-    // 绘制提示文字
-    ctx.fillStyle = '#ffffff'
-    ctx.textAlign = 'left'
-    ctx.font = '12px Arial'
-    lines.forEach((line, i) => {
-      // 做T收益行根据盈亏着色
-      if (line.startsWith('做T收益') || line.startsWith('收益率')) {
-        ctx.fillStyle = isProfit ? '#22c55e' : '#ef4444'
-      } else {
-        ctx.fillStyle = '#ffffff'
-      }
-      ctx.fillText(line, boxX + 8, boxY + 20 + i * lineHeight)
-    })
+    // [SHARED] 统一走公共 tooltip 绘制；做T边框保持紫色（OKX 用 #8b5cf6，与 Mini 的 #a855f7 各自原样）
+    const style: TooltipStyle = {
+      borderColor: '#8b5cf6',
+      fontSize: 12,
+      lineHeight: 18,
+      paddingX: 8,
+      cornerRadius: 6,
+    }
+    drawChartTooltip(ctx, lines, { x, y }, {
+      width, height, top: padding.top, right: padding.right, bottom: padding.bottom, left: padding.left,
+    }, style)
   }
 }
 

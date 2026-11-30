@@ -29,8 +29,11 @@ export function resolveAddValue(data: FundAccurateData): { netValue: number; est
     return { netValue: data.estimate, estimated: true }
   }
 
-  // [EDGE] 无估值（盘前等缓存里只有上一期净值）：回退上一期净值，不算估值
-  return { netValue: data.nav > 0 ? data.nav : 1, estimated: false }
+  // [EDGE] 无估值（如 011062 这类没有 fundgz 的债基）：只能退回上一期净值。
+  // [WHY] 与 Detail/Home/全景的加仓弹窗口径对齐：只要 navIsCurrent=false 就标 estimated，
+  //       晚上/次日真净值出来后 updateTradesByCode + getTodayFirstBuyCorrection 会按当天净值重算份额。
+  //       旧代码这里标 false，导致「无估值基金」永远拿昨日净值成交、再也不重算。
+  return { netValue: data.nav > 0 ? data.nav : 1, estimated: true }
 }
 
 /**
@@ -74,7 +77,7 @@ export function createTrade(params: {
 
   // [WHAT] 交易联动现金余额：买入扣减、卖出加回对应账户现金
   // [WHY] 用户希望「加仓/新增基金」自动从对应账户现金扣款、「减仓/清仓」自动回款，形成实时可用资金视图
-  // [GUARD] 仅对 支付宝/腾讯/京东 三账户维护现金；adjustCash:false 跳过历史/批量/自愈类建交易
+  // [GUARD] 仅对 支付宝/腾讯/京东 三账户维护现金；adjustCash:false 跳过历史/截图/自愈类建交易
   if (params.adjustCash !== false && params.source) {
     const CASH_ACCOUNTS = ['ali', 'TX', 'JD'] as const
     if ((CASH_ACCOUNTS as readonly string[]).includes(params.source) && params.amount > 0) {
@@ -139,9 +142,9 @@ export function getTodayFirstBuyCorrection(
   if (trades.some(t => t.type === 'auto_invest')) return null
   const buy = buys[0]
   if (!buy.amount) return null
-  // [WHAT] 只有「用盘中估值建的单」才需要晚上重算（estimateAtTrade 在 createTrade 里仅 estimated 时写入）。
-  //       批量导入用实际净值、estimated:false → estimateAtTrade 恒为空 → 永不重算，历史盈亏得以保留
-  //       （这正是批量导入与「今天新买」的本质区别：后者白天用估值、晚上重算为净值）。
+  // [WHAT] 只有「今天用非当期价格建的单」才需要晚上重算（estimateAtTrade 在 createTrade 里仅 estimated 时写入）。
+  //       调成本走独立入口、不建交易，自然没有 estimateAtTrade → 永不重算，实盘昨日净值口径得以保留。
+  //       批量录入已改为「今天新买」口径，同样走估值/estimated，晚上按当天净值重算。
   if (!buy.estimateAtTrade) return null
   // [WHAT] 白天用估值算的份额，晚上净值公布后：把「投入金额(buy.amount)」拿出来，
   //       用正式净值重算 份额 = 投入金额 / 净值、买入净值 = 净值。

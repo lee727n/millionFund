@@ -7,6 +7,7 @@
 import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { fetchSimpleKLineData, fetchHS300History, fetchFundAccurateData, type SimpleKLineData } from '@/api/fundFast'
 import { getTradesByCode, getTTradesByCode } from '@/utils/storage'
+import { drawChartTooltip, buildCostDiffLine, type TooltipLine, type TooltipStyle } from '@/utils/chartTooltip'
 import { useThemeStore } from '@/stores/theme'
 
 /** 外部传入的实时数据（估值 / 净值） */
@@ -489,7 +490,12 @@ function handleCanvasClick(e: MouseEvent) {
       perfIdx = extendedPerfData.length - 1
       fundReturn = extendedPerfData[perfIdx].fundReturn
     } else {
-      continue
+      // [FIX] 与 drawChart 同步：无延伸点时用 findDateIndex 7天兜底，
+      //       否则画出来的点点击不中（坐标算不出来）
+      const fallbackIdx = findDateIndex(filtered, trade.date)
+      if (fallbackIdx === -1) continue
+      perfIdx = fallbackIdx
+      fundReturn = perfData[fallbackIdx]?.fundReturn ?? 0
     }
 
     const px = toX(perfIdx)
@@ -901,9 +907,13 @@ function drawChart() {
       perfIdx = extendedPerfData.length - 1
       fundReturn = extendedPerfData[perfIdx].fundReturn
     } else {
-      // [DEBUG] 调试日志
-      // console.log('[MiniKLineChart] 跳过交易点:', trade.date, '原因: strictIdx=-1 且 (hasExtension=', hasExtension, '或 tradeDateOnly !== todayStr)')
-      continue
+      // [FIX] 严格匹配失败且无延伸点时，用最近日期兜底（7天内），与 OKXChart 同口径。
+      //       场景：今天（交易日）买入，K线数据里最新日期还是上周五、估值也没拉到（rt=null 无延伸点），
+      //       不兜底就会直接 continue 跳过 → 星标K线上今天买入点不显示，而 Detail 页 OKXChart 有 7 天兜底能显示。
+      const fallbackIdx = findDateIndex(filtered, trade.date)
+      if (fallbackIdx === -1) continue
+      perfIdx = fallbackIdx
+      fundReturn = perfData[fallbackIdx]?.fundReturn ?? 0
     }
 
     const x = toX(perfIdx)
@@ -1019,8 +1029,8 @@ function drawChart() {
     ctx.lineWidth = 1.5
     ctx.stroke()
 
-    // 根据类型构建提示框内容
-    let lines: string[] = []
+    // 根据类型构建提示框内容（第三行「净值」统一改为「本差：±x%」= 该点位距成本线的百分比）
+    let lines: TooltipLine[] = []
     let borderColor = colors.borderColor
 
     if (data.type === 'trade') {
@@ -1037,79 +1047,45 @@ function drawChart() {
         ? rt.value.currentValue
         : (perfSeries[perfSeries.length - 1]?.value ?? 0)
       const gainPct = base > 0 ? ((latestValue - base) / base) * 100 : 0
+      // 第三行：有成本显示「本差」，无成本回退「净值」
+      const costLine = buildCostDiffLine(trade.netValue, props.costNavValue, colors.upColor, colors.downColor)
       lines = [
-        `${isBuy ? '加仓' : '减仓'} ${trade.date}`,
-        `金额: ${trade.amount.toFixed(2)} 元`,
-        `净值: ${trade.netValue.toFixed(4)}`,
-        `涨幅: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%`
+        { text: `${isBuy ? '加仓' : '减仓'} ${trade.date}` },
+        { text: `金额: ${trade.amount.toFixed(2)} 元` },
+        costLine ?? { text: `净值: ${trade.netValue.toFixed(4)}` },
+        {
+          text: `涨幅: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%`,
+          color: gainPct >= 0 ? colors.upColor : colors.downColor,
+        },
       ]
     } else if (data.type === 'ttrade') {
       const t = data.ttrade
       const isBuy = data.ttradeType === 'buy'
       const isProfit = t.profit >= 0
       borderColor = '#a855f7'
+      const pointNav = isBuy ? t.buyNetValue : t.sellNetValue
+      const costLine = buildCostDiffLine(pointNav, props.costNavValue, colors.upColor, colors.downColor)
       lines = [
-        `${isBuy ? '做T买入' : '做T卖出'} ${isBuy ? t.buyDate : t.sellDate}`,
-        `金额: ${(isBuy ? t.buyAmount : t.sellAmount).toFixed(2)} 元`,
-        `净值: ${(isBuy ? t.buyNetValue : t.sellNetValue).toFixed(4)}`,
-        `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`,
-        `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`,
-        `持有天数: ${t.holdingDays} 天`
+        { text: `${isBuy ? '做T买入' : '做T卖出'} ${isBuy ? t.buyDate : t.sellDate}` },
+        { text: `金额: ${(isBuy ? t.buyAmount : t.sellAmount).toFixed(2)} 元` },
+        costLine ?? { text: `净值: ${pointNav.toFixed(4)}` },
+        { text: `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`, color: isProfit ? colors.upColor : colors.downColor },
+        { text: `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`, color: isProfit ? colors.upColor : colors.downColor },
+        { text: `持有天数: ${t.holdingDays} 天` },
       ]
     }
 
-    // 测量提示框尺寸
-    ctx.font = '10px Arial'
-    const maxWidth = Math.max(...lines.map(l => ctx.measureText(l).width))
-    const boxWidth = maxWidth + 12
-    const lineHeight = 14
-    const boxHeight = lines.length * lineHeight + 8
-
-    // 确定提示框位置（自动适应边界，四点都不溢出）
-    // [FIX] 之前只夹了 顶/右，基金「买入后下跌」时买点位置偏高，提示框翻到点下方会溢出底边被裁切。
-    //       这里先按「点在上方区域→放上方、点在下方区域→放下方」「点在左/右区域→放右/左」选主方向，
-    //       再用四边界兜底夹紧，保证任何角落点击都能完整看到。
-    const boxXRight = cp.x + 8
-    const boxXLeft = cp.x - boxWidth - 8
-    const boxYAbove = cp.y - boxHeight - 8
-    const boxYBelow = cp.y + 8
-    // 主方向：上方有空间放上方，否则放下方
-    let boxY = (cp.y > padding.top + boxHeight + 8) ? boxYAbove : boxYBelow
-    // 主方向：右侧有空间放右侧，否则放左侧
-    let boxX = (cp.x < width - padding.right - boxWidth - 8) ? boxXRight : boxXLeft
-    // 四边界兜底夹紧
-    if (boxY < padding.top) boxY = padding.top
-    if (boxY + boxHeight > height - padding.bottom) boxY = height - padding.bottom - boxHeight
-    if (boxX < padding.left) boxX = padding.left
-    if (boxX + boxWidth > width - padding.right) boxX = width - padding.right - boxWidth
-
-    // 绘制提示框背景
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.85)'
-    ctx.beginPath()
-    ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 4)
-    ctx.fill()
-
-    // 绘制提示框边框
-    ctx.strokeStyle = borderColor
-    ctx.lineWidth = 1
-    ctx.stroke()
-
-    // 绘制提示文字
-    ctx.textAlign = 'left'
-    ctx.font = '10px Arial'
-    lines.forEach((line, i) => {
-      let lineColor = '#ffffff'
-      if (data.type === 'ttrade' && (line.startsWith('做T收益') || line.startsWith('收益率'))) {
-        lineColor = data.ttrade.profit >= 0 ? colors.upColor : colors.downColor
-      } else if (data.type === 'trade' && line.startsWith('涨幅')) {
-        // [WHAT] 涨幅按涨跌染色，和 累计收益率线 / 当日涨跌幅 一致
-        const m = line.match(/-?\d+(?:\.\d+)?/)
-        const v = m ? parseFloat(m[0]) : 0
-        lineColor = v >= 0 ? colors.upColor : colors.downColor
-      }
-      ctx.fillStyle = lineColor
-      ctx.fillText(line, boxX + 6, boxY + 14 + i * lineHeight)
-    })
+    // [SHARED] 统一走公共 tooltip 绘制（测量/定位/背景/边框/逐行染色）
+    const style: TooltipStyle = {
+      borderColor,
+      fontSize: 10,
+      lineHeight: 14,
+      paddingX: 6,
+      cornerRadius: 4,
+    }
+    drawChartTooltip(ctx, lines, { x: cp.x, y: cp.y }, {
+      width, height, top: padding.top, right: padding.right, bottom: padding.bottom, left: padding.left,
+    }, style)
   }
 }
 

@@ -72,6 +72,9 @@ const COST_ADJUST_TRACE = false
 const COST_ADJUST_TRACE_CODE = '017811'
 function holdingNavIsCurrent(h: any): boolean {
   if (!h || !(h.currentValue > 0)) return false
+  // [FIX] 盘中拿的是估值，只是 valueDate 恰好是今天：不能当成「今日净值已出」。
+  //       否则刷新会把今天用估值建的单提前确认为「净」，用户也看不到估值标记。
+  if (h.isNav !== true) return false
   return isNavUpToDate({
     nav: h.currentValue,
     navDate: h.valueDate || '',
@@ -415,18 +418,33 @@ export const useHoldingStore = defineStore('holding', () => {
     const index = holdings.value.findIndex((h) => h.code === code)
     if (index === -1) return
 
-    const currentValue = data.currentValue
-    updateFundNetValue(code, currentValue)
+    // 实时读取 holding（不是快照！每次都读最新的）
+    const h = holdings.value[index]
 
-    // [EDGE] 净值无效只更新 name
+    // [FIX] 净值快照只能在拿到有效价格时写入。
+    // [WHY] 交易时间内估值接口失败时 fetchFundAccurateData 刻意返回 currentValue=0
+    //       （防止旧净值污染当日市值），但旧代码无论值是否有效都先 updateFundNetValue，
+    //       于是把持久化净值快照也写成了 0；云备份带上这个 0 后，跨设备恢复的持仓
+    //       （备份已剥掉 currentValue/marketValue）就彻底失去兜底，市值显示 0。
+    //       真实案例：011062 广发中债7-10年国开债指数E，fundgz 无估值，恢复后市值 0。
+    let currentValue = data.currentValue
+    // [FIX] 恢复出来的持仓没有 local currentValue 时，用最近一期已公布净值兜底算出市值。
+    //       仅在「本地无有效价格」时启用，绝不覆盖正常刷新中已有的价格（避免旧净值污染）。
+    const staleNavFallback = currentValue <= 0 && !((h.currentValue || 0) > 0) && (data.nav || 0) > 0
+    if (staleNavFallback) currentValue = data.nav
+
+    if (currentValue > 0) updateFundNetValue(code, currentValue)
+
+    // [EDGE] 净值无效：本地已有有效价格 → 保持原数据；否则只更新 name
     if (currentValue <= 0) {
-      const h = holdings.value[index]
       holdings.value[index] = { ...h, name: data.name || h.name, loading: false }
       return
     }
 
-    // 实时读取 holding（不是快照！每次都读最新的）
-    const h = holdings.value[index]
+    // 兜底口径按「净值」处理，不使用保护分支里的 0 涨幅 / fallback 标记
+    const dayChange = staleNavFallback ? (data.navChange || 0) : data.dayChange
+    const isNav = staleNavFallback ? true : data.isNav
+    const dataSource = staleNavFallback ? 'local_cache' : data.dataSource
 
     // 基于最新 holding 算 marketValue / profit
     const shares = h.shares || 0
@@ -436,8 +454,8 @@ export const useHoldingStore = defineStore('holding', () => {
     const marketValue = shares * currentValue
     const profit = (currentValue - buyNav) * shares
     const profitRate = marketValue > 0 ? profit / marketValue * 100 : 0
-    const prevNav = data.dayChange !== 0 ? currentValue / (1 + data.dayChange / 100) : currentValue
-    const todayProfit = shares * prevNav * (data.dayChange / 100)
+    const prevNav = dayChange !== 0 ? currentValue / (1 + dayChange / 100) : currentValue
+    const todayProfit = shares * prevNav * (dayChange / 100)
 
     const isQDII = h.isQDII === true
     // [WHAT] 判断净值是否已更新（进度条口径）
@@ -465,13 +483,13 @@ export const useHoldingStore = defineStore('holding', () => {
       marketValue,
       profit,
       profitRate,
-      todayChange: data.dayChange.toFixed(2),
+      todayChange: dayChange.toFixed(2),
       todayProfit,
       loading: false,
-      dataSource: data.dataSource,
-      // [WHY] 直接透传 fetchFundAccurateData 的结论，本层不做二次推导
-      isNav: data.isNav,
-      valueDate: data.navDate || data.estimateTime?.split(' ')[0],
+      dataSource,
+      // [WHY] 直接透传 fetchFundAccurateData 的结论；仅「恢复后净值兜底」这一路按净值语义改写
+      isNav,
+      valueDate: staleNavFallback ? (data.navDate || '') : (data.navDate || data.estimateTime?.split(' ')[0]),
       isUpdated,
       addedGain,
       // trendPrediction / fundScore 不在这里写 —— 下面后台任务独立更新

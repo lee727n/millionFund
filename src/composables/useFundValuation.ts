@@ -47,6 +47,9 @@ export function useFundValuation() {
    */
   function holdingNavIsCurrent(h: any): boolean {
     if (!h || !(h.currentValue > 0)) return false
+    // [FIX] 盘中估值虽然 valueDate=今天，但不是净值：不能被当成「当期净值已出」而跳过拉取
+    //       或提前把今天的估值单确认为净值。净值公布后 isNav 会变 true，快路径照常生效。
+    if (h.isNav !== true) return false
     return isNavUpToDate({
       nav: h.currentValue,
       navDate: h.valueDate || '',
