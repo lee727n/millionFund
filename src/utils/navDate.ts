@@ -85,3 +85,30 @@ export function isNavUpToDate(input: NavUpToDateInput): boolean {
   if (!isQDII) return false
   return navDate === getPrevWorkdaySync(today)
 }
+
+/**
+ * [WHAT] QDII「已更新但 0.00%」的可疑持仓：净值有效、已判定为净值，但涨幅为 0。
+ * [WHY] 东财 pingzhongdata 把新公布 QDII 净值的空 JZZZL 写成 equityReturn=0，
+ *       holding.todayChange 一旦落成 '0.00'，holdingNavIsCurrent 会一直命中快路径，
+ *       永远不再重新拉估值 → 即使修好了数据层，界面仍然停在 0%。
+ * [HOW] 每个基金/自然日只放行一次重新拉取（用 localStorage 打标），
+ *       真实 0% 的日子也只会多打一次接口，不会每 60s 重复拉。
+ * [SCOPE] 只在「已更新快路径」的判定处调用；不影响 isNavUpToDate 本身的日期口径。
+ */
+export function shouldRecheckZeroChange(
+  code: string,
+  holding: { isQDII?: boolean; isNav?: boolean; currentValue?: number; todayChange?: string } | null | undefined
+): boolean {
+  if (!holding || holding.isQDII !== true || holding.isNav !== true || !(holding.currentValue > 0)) return false
+  if (!(Math.abs(parseFloat(holding.todayChange || '')) === 0)) return false
+
+  const key = `fund_qdii_zero_recheck_${code}_${getCalendarDateStr()}`
+  try {
+    if (typeof localStorage === 'undefined') return true
+    if (localStorage.getItem(key)) return false
+    localStorage.setItem(key, '1')
+  } catch {
+    // localStorage 不可用（隐私模式等）：放行一次，不影响主流程
+  }
+  return true
+}

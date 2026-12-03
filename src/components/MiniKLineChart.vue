@@ -282,6 +282,42 @@ function findDateIndex(data: { time: string }[], targetDate: string): number {
   return -1
 }
 
+/**
+ * [FIX] 交易点/T交易点的唯一坐标解析器：绘制(click) 共用同一套口径。
+ * [WHY] 原绘制用 findDateIndex（含 7 天兜底），点击用严格匹配；今天买入/卖出的点在
+ *       filtered（仅已发布净值）里不存在时，绘制会被兜底吸附到前一个交易日，而点击
+ *       又只认延伸点 → 紫点画偏且点不出 tooltip。Detail 页 OKXChart 把今日估值并进
+ *       数据数组再用同一个 findDateIndex，所以两边表现不一致。
+ * [HOW] 顺序：① 日期(忽略时分)精确命中 filtered → ② 今天且存在估值延伸点 → 用最后一根
+ *       延伸点（今天没有延伸点则直接不画）→ ③ 其它日期才允许 findDateIndex 的 7 天兜底。
+ *       ②必须早于③，否则今天点永远会被吸附到前一个交易日。
+ */
+function resolveTradePointIndex(
+  filtered: SimpleKLineData[],
+  perfData: PerfPoint[],
+  extendedPerfData: PerfPoint[],
+  hasExtension: boolean,
+  targetDate: string,
+  todayStr: string,
+): { idx: number; fundReturn: number } | null {
+  if (!targetDate) return null
+  const targetDateOnly = (targetDate.split(' ')[0] || targetDate).slice(0, 10)
+  let idx = filtered.findIndex(d => ((d.time.split(' ')[0] || d.time).slice(0, 10)) === targetDateOnly)
+  if (idx !== -1) return { idx, fundReturn: perfData[idx]?.fundReturn ?? 0 }
+
+  // 今天的点用估值延伸点（必须在 7 天兜底之前）；
+  // 今天没有延伸点时宁可不画，也绝不能用 7 天兜底把今天的操作标到前一个交易日
+  if (targetDateOnly === todayStr) {
+    if (!hasExtension) return null
+    const last = extendedPerfData.length - 1
+    return { idx: last, fundReturn: extendedPerfData[last]?.fundReturn ?? 0 }
+  }
+
+  idx = findDateIndex(filtered, targetDate)
+  if (idx === -1) return null
+  return { idx, fundReturn: perfData[idx]?.fundReturn ?? 0 }
+}
+
 // ========== 计算：周期过滤 ==========
 function getFilteredData(): SimpleKLineData[] {
   const periodKey = props.period || DEFAULT_PERIOD
@@ -466,73 +502,45 @@ function handleCanvasClick(e: MouseEvent) {
   const tTrades = getTTradesByCode(props.fundCode)
 
   // 检测是否点击了交易标记点
+  // [FIX] 坐标解析统一走 resolveTradePointIndex，与 drawChart 画点完全一致；
+  //       普通买卖点和 T 紫点放在同一个「最近命中」竞争里（原来先用普通交易短路，
+  //       同日/相邻点会把紫点挡住导致 tooltip 点不出来）。同距离时紫点在上层绘制，优先紫点。
   let clickedTrade: any = null
   let clickedTTrade: any = null
   let clickedTTradeType: 'buy' | 'sell' | null = null
+  let bestDist = 10
+  let bestIsT = false
 
-  // [FIX] 严格匹配日期，匹配不到再检查是否是今天的交易（延伸点），与 drawChart 的画法一致；
-  //       不再用 findDateIndex（有 7 天兜底会把 9.30 误匹配到 9.29），并且取「最近命中」而非第一个命中，
-  //       避免相邻日期的交易点互相遮挡（例如 9.29 加仓点挡住 9.30 加仓点）
-  let bestTradeDist = 10
   for (const trade of trades) {
-    const tradeDateOnly = (trade.date.split(' ')[0] || trade.date).slice(0, 10)
-    const strictIdx = filtered.findIndex(d => {
-      const dDateOnly = (d.time.split(' ')[0] || d.time).slice(0, 10)
-      return dDateOnly === tradeDateOnly
-    })
-
-    let perfIdx = -1
-    let fundReturn = 0
-    if (strictIdx !== -1) {
-      perfIdx = strictIdx
-      fundReturn = perfData[strictIdx]?.fundReturn ?? 0
-    } else if (hasExtension && tradeDateOnly === todayStr) {
-      perfIdx = extendedPerfData.length - 1
-      fundReturn = extendedPerfData[perfIdx].fundReturn
-    } else {
-      // [FIX] 与 drawChart 同步：无延伸点时用 findDateIndex 7天兜底，
-      //       否则画出来的点点击不中（坐标算不出来）
-      const fallbackIdx = findDateIndex(filtered, trade.date)
-      if (fallbackIdx === -1) continue
-      perfIdx = fallbackIdx
-      fundReturn = perfData[fallbackIdx]?.fundReturn ?? 0
-    }
-
-    const px = toX(perfIdx)
-    const py = toY(fundReturn)
+    const point = resolveTradePointIndex(filtered, perfData, extendedPerfData, hasExtension, trade.date, todayStr)
+    if (!point) continue
+    const px = toX(point.idx)
+    const py = toY(point.fundReturn)
     const dist = Math.sqrt((px - x) ** 2 + (py - y) ** 2)
-    if (dist < bestTradeDist) {
-      bestTradeDist = dist
+    if (dist < bestDist) {
+      bestDist = dist
+      bestIsT = false
       clickedTrade = { ...trade, x: px, y: py }
+      clickedTTrade = null
     }
   }
 
-  // 检测T交易点（同样严格匹配 + 延伸点逻辑 + 最近命中）
-  if (!clickedTrade) {
-    let bestTDist = 10
-    for (const t of tTrades) {
-      const buyDateOnly = (t.buyDate.split(' ')[0] || t.buyDate).slice(0, 10)
-      const sellDateOnly = (t.sellDate.split(' ')[0] || t.sellDate).slice(0, 10)
-
-      const buyIdx = filtered.findIndex(d => ((d.time.split(' ')[0] || d.time).slice(0, 10)) === buyDateOnly)
-      const sellIdx = filtered.findIndex(d => ((d.time.split(' ')[0] || d.time).slice(0, 10)) === sellDateOnly)
-
-      let buyPerfIdx = -1, sellPerfIdx = -1, buyReturn = 0, sellReturn = 0
-      if (buyIdx !== -1) { buyPerfIdx = buyIdx; buyReturn = perfData[buyIdx]?.fundReturn ?? 0 }
-      else if (hasExtension && buyDateOnly === todayStr) { buyPerfIdx = extendedPerfData.length - 1; buyReturn = extendedPerfData[buyPerfIdx].fundReturn }
-      else continue
-
-      if (sellIdx !== -1) { sellPerfIdx = sellIdx; sellReturn = perfData[sellIdx]?.fundReturn ?? 0 }
-      else if (hasExtension && sellDateOnly === todayStr) { sellPerfIdx = extendedPerfData.length - 1; sellReturn = extendedPerfData[sellPerfIdx].fundReturn }
-      else continue
-
-      const bx = toX(buyPerfIdx), by = toY(buyReturn)
-      const sx = toX(sellPerfIdx), sy = toY(sellReturn)
-
-      const distB = Math.sqrt((bx - x) ** 2 + (by - y) ** 2)
-      if (distB < bestTDist) { bestTDist = distB; clickedTTrade = { ...t, x: bx, y: by }; clickedTTradeType = 'buy' }
-      const distS = Math.sqrt((sx - x) ** 2 + (sy - y) ** 2)
-      if (distS < bestTDist) { bestTDist = distS; clickedTTrade = { ...t, x: sx, y: sy }; clickedTTradeType = 'sell' }
+  for (const t of tTrades) {
+    for (const type of ['buy', 'sell'] as const) {
+      const date = type === 'buy' ? t.buyDate : t.sellDate
+      const point = resolveTradePointIndex(filtered, perfData, extendedPerfData, hasExtension, date, todayStr)
+      if (!point) continue
+      const px = toX(point.idx)
+      const py = toY(point.fundReturn)
+      const dist = Math.sqrt((px - x) ** 2 + (py - y) ** 2)
+      // 紫点是后画在上层的；等距时让紫点胜出，避免被同日普通交易点吃掉 tooltip
+      if (dist < bestDist || (!bestIsT && dist === bestDist)) {
+        bestDist = dist
+        bestIsT = true
+        clickedTTrade = { ...t, x: px, y: py }
+        clickedTTradeType = type
+        clickedTrade = null
+      }
     }
   }
 
@@ -884,40 +892,13 @@ function drawChart() {
   // }
 
   for (const trade of trades) {
-    // [FIX] 不能用 findDateIndex（有7天兜底），今天的交易日期不在 filtered 里会错误匹配到最近日期
-    // 必须严格匹配日期，匹配不到就检查是否是今天（延伸点）
-    const tradeDateOnly = (trade.date.split(' ')[0] || trade.date).slice(0, 10)
-    const strictIdx = filtered.findIndex(d => {
-      const dDateOnly = (d.time.split(' ')[0] || d.time).slice(0, 10)
-      return dDateOnly === tradeDateOnly
-    })
+    // [FIX] 与 handleCanvasClick 共用 resolveTradePointIndex：今天估值延伸点优先于 7 天兜底，
+    //       否则今天的买卖点会被画到前一个交易日，且点击坐标对不上。
+    const point = resolveTradePointIndex(filtered, perfData, extendedPerfData, hasExtension, trade.date, todayStr)
+    if (!point) continue
 
-    // [DEBUG] 调试日志
-    // console.log('[MiniKLineChart] 交易日期:', trade.date, '→ 提取:', tradeDateOnly, '→ strictIdx:', strictIdx)
-
-    let perfIdx: number
-    let fundReturn: number
-
-    if (strictIdx !== -1) {
-      // 严格匹配成功
-      perfIdx = strictIdx
-      fundReturn = perfData[strictIdx]?.fundReturn ?? 0
-    } else if (hasExtension && tradeDateOnly === todayStr) {
-      // 今天的交易 → 使用延伸点
-      perfIdx = extendedPerfData.length - 1
-      fundReturn = extendedPerfData[perfIdx].fundReturn
-    } else {
-      // [FIX] 严格匹配失败且无延伸点时，用最近日期兜底（7天内），与 OKXChart 同口径。
-      //       场景：今天（交易日）买入，K线数据里最新日期还是上周五、估值也没拉到（rt=null 无延伸点），
-      //       不兜底就会直接 continue 跳过 → 星标K线上今天买入点不显示，而 Detail 页 OKXChart 有 7 天兜底能显示。
-      const fallbackIdx = findDateIndex(filtered, trade.date)
-      if (fallbackIdx === -1) continue
-      perfIdx = fallbackIdx
-      fundReturn = perfData[fallbackIdx]?.fundReturn ?? 0
-    }
-
-    const x = toX(perfIdx)
-    const y = toY(fundReturn)
+    const x = toX(point.idx)
+    const y = toY(point.fundReturn)
     const isBuy = trade.type === 'buy'
     ctx.beginPath()
     ctx.arc(x, y, 2.5, 0, Math.PI * 2)
@@ -928,35 +909,12 @@ function drawChart() {
 
   // ========== T交易紫色点 + 虚线连接 ==========
   for (const t of tTrades) {
-    let buyIdx = findDateIndex(filtered, t.buyDate)
-    let sellIdx = findDateIndex(filtered, t.sellDate)
-    let buyPerfIdx = buyIdx
-    let sellPerfIdx = sellIdx
-    let buyReturn = perfData[buyIdx]?.fundReturn ?? 0
-    let sellReturn = perfData[sellIdx]?.fundReturn ?? 0
+    const buyPoint = resolveTradePointIndex(filtered, perfData, extendedPerfData, hasExtension, t.buyDate, todayStr)
+    const sellPoint = resolveTradePointIndex(filtered, perfData, extendedPerfData, hasExtension, t.sellDate, todayStr)
+    if (!buyPoint || !sellPoint) continue
 
-    // [FIX] 提取日期部分进行比较，避免时间部分导致比较失败
-    const buyDateOnly = (t.buyDate.split(' ')[0] || t.buyDate).slice(0, 10)
-    const sellDateOnly = (t.sellDate.split(' ')[0] || t.sellDate).slice(0, 10)
-
-    // 如果买入日期找不到，检查是否是今天且存在延伸点
-    if (buyIdx === -1 && hasExtension && buyDateOnly === todayStr) {
-      buyPerfIdx = extendedPerfData.length - 1
-      buyReturn = extendedPerfData[buyPerfIdx].fundReturn
-    } else if (buyIdx === -1) {
-      continue
-    }
-
-    // 如果卖出日期找不到，检查是否是今天且存在延伸点
-    if (sellIdx === -1 && hasExtension && sellDateOnly === todayStr) {
-      sellPerfIdx = extendedPerfData.length - 1
-      sellReturn = extendedPerfData[sellPerfIdx].fundReturn
-    } else if (sellIdx === -1) {
-      continue
-    }
-
-    const bx = toX(buyPerfIdx), by = toY(buyReturn)
-    const sx = toX(sellPerfIdx), sy = toY(sellReturn)
+    const bx = toX(buyPoint.idx), by = toY(buyPoint.fundReturn)
+    const sx = toX(sellPoint.idx), sy = toY(sellPoint.fundReturn)
 
     // 虚线连接
     ctx.strokeStyle = '#a855f780'; ctx.lineWidth = 1; ctx.setLineDash([3, 3])

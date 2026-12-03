@@ -6,7 +6,7 @@ import { ref, computed } from 'vue'
 import { fetchFundAccurateData, type FundAccurateData } from '@/api/fundFast'
 import { updateTradesByCode, getTrades, saveTrades } from '@/utils/storage'
 import { getTodayFirstBuyCorrection } from '@/composables/useFundTrade'
-import { getCalendarDateStr, getProgressDateStr, isNavUpToDate } from '@/utils/navDate'
+import { getCalendarDateStr, getProgressDateStr, isNavUpToDate, shouldRecheckZeroChange } from '@/utils/navDate'
 import { useHoldingStore } from '@/stores/holding'
 
 export interface FundValuationData {
@@ -96,7 +96,9 @@ export function useFundValuation() {
         // 直接复用 holdingStore 数据，不再调用 API
         // [FIX] 用 holdingNavIsCurrent（基于 valueDate 重跑 isNavUpToDate）替代持久化的 isUpdated 布尔，
         //       否则跨天后 isUpdated 仍为 true，会一直回灌旧净值/旧涨幅、永不重拉
-        if (holdingNavIsCurrent(holding)) {
+        // [FIX 2026-11-30] QDII「已更新但 0.00%」：每个自然日放行一次重新拉取，
+        // 否则 stored todayChange='0.00' 会被快路径永久复用，真实涨幅永远进不来
+        if (holdingNavIsCurrent(holding) && !shouldRecheckZeroChange(code, holding)) {
           liveFundData.value.set(code, {
             estimate: 0,
             nav: holding.currentValue,

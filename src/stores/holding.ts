@@ -8,7 +8,7 @@ import { ref, computed } from 'vue'
 import type { HoldingRecord, HoldingSummary } from '@/types/fund'
 import { STORAGE_KEYS, getHoldings, saveHoldings, removeFromWatchlist, updateTradesByCode, getTrades, saveTrades, isStarredFund } from '@/utils/storage'
 // [REFACTOR] getProgressDateStr / isNavUpToDate 已抽到 utils/navDate.ts，与 fundFast.ts 共用同一份
-import { isNavUpToDate, getProgressDateStr, getCalendarDateStr } from '@/utils/navDate'
+import { isNavUpToDate, getProgressDateStr, getCalendarDateStr, shouldRecheckZeroChange } from '@/utils/navDate'
 import { getTodayFirstBuyCorrection, createTrade } from '@/composables/useFundTrade'
 import { updateFundNetValue } from '@/utils/storage'
 import { fetchFundAccurateData, type FundAccurateData, clearHoldingsCache as clearFundHoldingsCache } from '@/api/fundFast'
@@ -305,14 +305,21 @@ export const useHoldingStore = defineStore('holding', () => {
     isRefreshing.value = true
     const holdingsList = [...holdings.value]
 
+    // [FIX 2026-11-30] QDII「已更新但 0.00%」的持仓每个自然日放行一次重拉：
+    // todayChange 一旦落成 '0.00'，holdingNavIsCurrent 会持续命中快路径，数据层修好了也进不去。
+    const zeroChangeRecheckCodes = new Set(
+      holdingsList.filter(h => shouldRecheckZeroChange(h.code, h)).map(h => h.code)
+    )
+    const canReuseHolding = (h: any) => holdingNavIsCurrent(h) && !zeroChangeRecheckCodes.has(h.code)
+
     try {
       // [FIX] 只刷新「手上净值日期不是当前这一期」的基金（净值未发布 / 跨天未更新，需要重拉）
       // 已更新（valueDate 已是今天或盘前归上一工作日）的基金直接复用 holding 数据，无需重复拉取
-      const staleHoldings = holdingsList.filter(h => !holdingNavIsCurrent(h))
+      const staleHoldings = holdingsList.filter(h => !canReuseHolding(h))
 
       // 先处理已更新的基金：直接复用 holding 数据，不调 API
       holdingsList.forEach(holding => {
-        if (holdingNavIsCurrent(holding)) {
+        if (canReuseHolding(holding)) {
           const data = {
             code: holding.code,
             name: holding.name || '',
@@ -359,7 +366,7 @@ export const useHoldingStore = defineStore('holding', () => {
       const today = getCalendarDateStr()
       let holdingChanged = false
       holdings.value.forEach(h => {
-        if (!holdingNavIsCurrent(h)) return
+        if (!canReuseHolding(h)) return
         const nav = h.currentValue || 0
         const navDate = h.valueDate || ''
         if (!(nav > 0)) return

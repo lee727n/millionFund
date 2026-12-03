@@ -27,6 +27,7 @@
 - **两个「今天」必须分开**（共用 `isNavUpToDate`，传不同 today）：`getCalendarDateStr()` 自然日（估值/交易守卫/缓存新鲜度）；`getProgressDateStr()` 仅进度条专用，9点前归属上一工作日。非交易日 `getProgressDateStr()` 也归属上一工作日（`isWorkday()` 借 `isHolidaySync`）；净值缓存窗口 `hour<18`。
 - **`holdingNavIsCurrent()` 必须同时判 `h.isNav===true`**（2026-11-24）：盘中估值的 `valueDate` 也是今天，旧逻辑只比日期会把估值当「今日净值已出」→ 估值单被提前确认为「净」、快路径跳过刷新。两处（holding.ts / useFundValuation.ts）都要有这个守卫。
 - **买入口径铁律（2026-11-24，双模式）**：批量录入弹窗每条有「今天买入」勾选框（默认勾）。勾选=今天新买入：收益字段禁用，走 `commitFundPurchase`，买点=今天，盘中估值标 `estimated/estimateAtTrade`，净值公布后重算份额；不勾=前几天买的今天补录：走 `commitHistoricalHolding`（旧批量导入口径，`data.nav` 算份额、`navDate` 买点、收益反推 buyNetValue、不标 estimated、不动现金）。两条路径都在 `src/composables/useFundPurchase.ts`；单个添加只走新买入。Detail/全景长按右键的「调成本」是独立功能（昨日 nav 换算份额，不动），不要与批量补录混为一谈。`resolveAddValue()` 无估值时也标 estimated，否则债基永远按昨日净值成交。
+- **QDII「已更新但 0%」数据源坑（2026-11-30，已修）**：东财 `pingzhongdata` 的 `Data_netWorthTrend` 有两个系统性缺陷——(1) x 时间戳比官方净值日期早一个交易日（净值本身是对的，如 016702 点 x=11-26 的净值 1.7437 = 官方 FSRQ=11-27）；(2) QDII 新净值刚公布时官方 `JZZZL` 为空，`equityReturn` 被写成 0 → 基金名黄（`isUpdated=true`）但今日涨幅 0.00%。`fetchFundAccurateData` 的 `reconcileSuspiciousNavChange` **先本地用相邻两期净值反算涨幅**（不依赖额外接口），再尽力走 `fetchNetValueHistory`（f10/lsjz JSONP）复核日期；该接口按 Referer 放行，仅 localhost / capacitor://localhost / 东财域名有效，局域网 IP 与部署域名会被拒 → 失败时保留本地反算结果并用 `getNextWorkdaySync()` 把可疑 QDII 日期顺延一个工作日，绝不回退成 0%。`officialnav_<code>` 缓存 10min（已登记 `clearFundCache` 前缀）。**另一个坑**：`todayChange='0.00'` 一旦落盘，`holdingNavIsCurrent` 快路径会永久复用它，数据层修好也进不去 → `shouldRecheckZeroChange()` 在 `holding.ts`/`useFundValuation.ts` 每基金每日放行一次重拉。不要用 `dataSource==='nav'` 或 `equityReturn` 判断涨幅真实性，仍以 `isNav`/`navIsCurrent` 为准。
 
 ## 刷新短路（数据不对先查这）
 1. `isUpdated` 粘性布尔陷阱（2026-09-15/16）：两处跳过条件改 `holdingNavIsCurrent(h)`，必须不传 today（默认自然日），不能用 `getProgressDateStr()`。**必须不传今天**——QDII 09:00 前恒 true 致不重拉。快路径须按进度条口径重算写回 `isUpdated`。
@@ -39,7 +40,7 @@
 
 ## 星标K线（StarKLinePanel）= 唯一展示层，3处复用
 - `src/components/StarKLinePanel.vue`：独立页 `views/StarKLine.vue`、全景第二列（传 `liveFundData`）、手机版 `views/MobileStarKLine.vue`。增删靠 window `starred-funds-changed` 事件。`MiniKLineChart.realtime` prop 父传则不自取；估值只认 `isNav`。
-- **点击命中铁律**：`handleCanvasClick` 必须与 `drawChart` 用同一套坐标（`extendedPerfData`/`hasExtension`/`todayStr`，`toX` 用 `extendedPerfData.length`）；交易命中严格日期匹配（禁 `findDateIndex` 7天兜底），取最近命中而非首命中。否则点今天加仓点会显前一天 tooltip。
+- **点击命中铁律**：`handleCanvasClick` 必须与 `drawChart` 用同一套坐标（`extendedPerfData`/`hasExtension`/`todayStr`，`toX` 用 `extendedPerfData.length`），取最近命中而非首命中。2026-12-01 起统一走 `resolveTradePointIndex()`：①日期精确匹配 filtered → ②今天用延伸点（无延伸点直接不画，禁 7 天兜底吸到前一天）→ ③仅非今天的过去日期允许 `findDateIndex` 兜底。普通买卖点与 T 紫点同池按距离竞争，等距紫点优先（紫点后画在上层）。Detail 页 OKXChart 是把今日估值并进数据数组再统一 findDateIndex，所以位置永远正确；Mini 不允许再出现「绘制兜底、点击严格」两套坐标。
 - **Y范围铁律**：点击 `toY` 必须含 HS300 返回（`showHS300Line` 时）和成本线返回（`costNavValue>0`），与 `drawChart` 的 `allReturns` 一字不差，否则高亮红点跑到下方很远。
 - 星标快照：`STARRED_FUNDS` 由 `string[]` 升级为 `StarredFundMeta[]`（每只冗余 name/addedGain/buyNetValue/source/isQDII）；删持仓后 `fundInfoMap` 用快照兜底仍显示。删持仓后靠快照继续显示与「量化观察删除语义」无关，别误改。`updateStarredFundMeta()` 不广播 `starred-funds-changed`（死循环）；快照刷新仅持仓存在时。
 

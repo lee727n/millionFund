@@ -3,11 +3,12 @@
 // [DEPS] 天天基金公开接口
 
 import { cache, CACHE_TTL } from './cache'
+import { fetchNetValueHistory } from './fund'
 import { push2Fetch } from '@/utils/http'
 import { isMobile } from '@/utils/platform'
 import { isTradingTime, persistCache, fetchETFRank } from './tiantianApi'
 import type { FundEstimate, NetValueRecord } from '@/types/fund'
-import { getPrevWorkdaySync, isHolidaySync, clearHolidayCache } from '../utils/holiday'
+import { getPrevWorkdaySync, getNextWorkdaySync, isHolidaySync, clearHolidayCache } from '../utils/holiday'
 import { getFundNetValues } from '../utils/storage'
 // [REFACTOR] isNavUpToDate 已抽到 utils/navDate.ts，与 holding.ts 共用同一份
 // [NOTE] getProgressDateStr()（9 点前归属上一交易日）只服务于 holding.ts 的进度条，本文件一律用自然日
@@ -16,7 +17,7 @@ import { getCalendarDateStr, isNavUpToDate } from '../utils/navDate'
 // [WHAT] 清除指定基金的缓存数据（不包括持仓缓存）
 // [FIX] 持仓缓存保持持久化，只有手动刷新时才清除
 export function clearFundCache(code: string): void {
-  const prefixes = ['estimate', 'netvalue', 'kline', 'period', 'accurate']
+  const prefixes = ['estimate', 'netvalue', 'kline', 'period', 'accurate', 'officialnav']
 
   // [FIX] 清除内存缓存中所有匹配的键
   prefixes.forEach(prefix => {
@@ -1767,6 +1768,93 @@ export interface FundAccurateData {
   updateTime: string
 }
 
+// ========== 最新净值「已更新但 0%」复核 ==========
+// [WHAT] 东财 pingzhongdata 的 Data_netWorthTrend 有两个已知缺陷：
+//   1) x 时间戳系统性比官方净值日期早一个交易日（实测 016702 最新点 x=2026-11-26，
+//      官方 f10/lsjz 的 FSRQ=2026-11-27，两条记录的净值完全相同）；
+//   2) QDII 新净值刚公布时官方 JZZZL 为空，pingzhongdata 把 equityReturn 写成 0，
+//      于是持仓页出现「基金名已变黄（isUpdated=true）但当日涨幅 0.00%」。
+//      实测 2026-11-30 晚：016702/016701/018147/539002 最新一期 JZZZL 均为空。
+// [WHY] 先从 pingzhongdata 自己相邻两期净值反算涨幅（零依赖，手机局域网 IP / 已部署域名同样生效）；
+//       再尽力用官方 f10/lsjz JSONP 复核净值日期与 JZZZL。该接口按 Referer 放行，
+//       只在 localhost / capacitor://localhost / 东财域名有效，局域网 IP 或部署域名会被拒，
+//       因此它只能作为「额外校正」——失败时必须保留本地反算结果，绝不能回退回 0%。
+// [SCOPE] 不改 pingzhongdata 主链路；官方接口失败/超时时使用本地反算结果。
+const OFFICIAL_NAV_TTL = 10 * 60 * 1000
+const officialNavPending = new Map<string, Promise<NetValueRecord[]>>()
+
+function fetchOfficialNavRecords(code: string): Promise<NetValueRecord[]> {
+  const cacheKey = `officialnav_${code}`
+  const cached = cache.get<NetValueRecord[]>(cacheKey)
+  if (cached) return Promise.resolve(cached)
+
+  const pending = officialNavPending.get(code)
+  if (pending) return pending
+
+  const task = fetchNetValueHistory(code, 5).then(records => {
+    if (records.length > 0) cache.set(cacheKey, records, OFFICIAL_NAV_TTL)
+    return records
+  }).finally(() => {
+    officialNavPending.delete(code)
+  })
+  officialNavPending.set(code, task)
+  return task
+}
+
+async function reconcileSuspiciousNavChange(code: string, history: NetValueHistoryResult, isQDII: boolean): Promise<NetValueHistoryResult> {
+  const records = history.records
+  if (records.length === 0 || !(records[0].netValue > 0)) return history
+  const latest = records[0]
+  const prev = records[1]
+  if (!prev || !(prev.netValue > 0)) return history
+
+  const signedDelta = (latest.netValue - prev.netValue) / prev.netValue * 100
+  // [核心修复] 涨幅为 0 但净值明显变化 = 东财把空 JZZZL 写成了 equityReturn=0。
+  // 先用主链路自己的两期净值反算，不依赖任何额外接口。
+  const suspicious = !(Math.abs(latest.changeRate) > 0) && Math.abs(signedDelta) > 0.01
+  const localFixed: NetValueHistoryResult = suspicious
+    ? { ...history, records: [{ ...latest, changeRate: Math.round(signedDelta * 100) / 100 }, ...records.slice(1)] }
+    : history
+
+  // [FIX] 官方接口不可用时（手机局域网 IP / 部署域名会被 Referer 拒），
+  // 对「可疑的新 QDII 净值」把早一天的主链路日期顺延一个工作日，
+  // 否则 isNavUpToDate 会判未更新 → 名字由黄变灰，且快路径反复重拉。
+  const fallbackFixed: NetValueHistoryResult = (isQDII && suspicious && !isNavUpToDate({
+    nav: latest.netValue,
+    navDate: latest.date,
+    isQDII: true
+  }))
+    ? { ...localFixed, records: [{ ...localFixed.records[0], date: getNextWorkdaySync(latest.date) }, ...localFixed.records.slice(1)] }
+    : localFixed
+
+  // QDII 一律再尝试官方复核（顺带修正早一天的净值日期）；普通基金只在可疑情形复核。
+  if (!isQDII && !suspicious) return fallbackFixed
+
+  try {
+    const official = await fetchOfficialNavRecords(code)
+    if (official.length === 0 || !(official[0].netValue > 0)) return fallbackFixed
+    // 官方日期反而更旧时不覆盖，避免把更新的净值回退成旧一期
+    if (official[0].date < latest.date) return fallbackFixed
+
+    const fixed = official.map((record, i) => {
+      const next = official[i + 1]
+      let changeRate = record.changeRate
+      if (!(Math.abs(changeRate) > 0) && next && next.netValue > 0 && record.netValue > 0) {
+        const computed = (record.netValue - next.netValue) / next.netValue * 100
+        // [WHY] 只补「明显变化」的缺失涨幅；净值未变（或分红导致的小数误差）保持 0，
+        //       不拿反算值伪造涨幅
+        if (Math.abs(computed) > 0.005) changeRate = Math.round(computed * 100) / 100
+      }
+      return { ...record, changeRate }
+    })
+    return { records: fixed, fundName: history.fundName }
+  } catch {
+    // [关键] 官方接口被 Referer 拒绝 / 超时：保留本地反算 + 日期顺延结果，
+    // 绝不能 return history 把 0% 放回去
+    return fallbackFixed
+  }
+}
+
 /**
  * 获取基金准确数据（多源验证）
  * [WHY] 同时从估值和净值接口获取，交叉验证确保准确
@@ -1787,6 +1875,10 @@ export async function fetchFundAccurateData(code: string, isQDII: boolean = fals
     fetchFundEstimateFast(code, forceRefresh).catch(() => null),
     fetchNetValueHistoryFast(code, 2, forceRefresh).catch(() => ({ records: [], fundName: '' }))  // 只获取最近 2 天的净值
   ])
+
+  // [FIX 2026-11-30] 若最新一期涨幅为 0 但净值明显变化（QDII 新净值刚公布时 JZZZL 为空），
+  // 用官方 lsjz 复核净值日期与涨幅，修掉「黄色已更新 + 0.00%」
+  const accurateHistory = await reconcileSuspiciousNavChange(code, historyResult, isQDII)
 
   // [DEBUG] 打印获取到的数据
   // console.log('基金数据:', {
@@ -1823,7 +1915,7 @@ export async function fetchFundAccurateData(code: string, isQDII: boolean = fals
   // console.log(`[交易时间判断] ${code}: dayOfWeek=${dayOfWeek}, isWeekday=${isWeekday}, currentHour=${currentHour}, currentMinute=${currentMinute}, isTradingHours=${isTradingHours}, inTradingTime=${inTradingTime}`)
 
   // [WHAT] 从历史净值中提取最新净值（第一个点是最新的）
-  const historyData = historyResult.records || []
+  const historyData = accurateHistory.records || []
   const latestNav = historyData.length > 0 ? historyData[0] : null
   const navData = latestNav ? {
     netValue: latestNav.netValue,
@@ -1834,7 +1926,7 @@ export async function fetchFundAccurateData(code: string, isQDII: boolean = fals
   // [WHAT] 构建结果，优先使用历史净值中的基金名称
   const result: FundAccurateData = {
     code,
-    name: estimateData?.name || historyResult.fundName || '',
+    name: estimateData?.name || accurateHistory.fundName || '',
     nav: navData?.netValue || 0,
     navDate: navData?.date || '',
     navChange: navData?.changeRate || 0,

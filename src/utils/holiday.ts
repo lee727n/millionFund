@@ -360,6 +360,35 @@ export function getPrevWorkdaySync(date: string): string {
 }
 
 /**
+ * 获取后一个工作日（跳过周末和节假日）
+ * [WHY] 东财 pingzhongdata 的净值日期系统性比官方 FSRQ 早一个交易日；
+ *       官方 lsjz 接口不可用时（手机局域网 IP / 已部署域名会被 Referer 拒绝），
+ *       需要把可疑的新净值日期顺延一个工作日，否则 QDII 会被判定「未更新」。
+ * @param date 当前日期
+ */
+export function getNextWorkdaySync(date: string): string {
+  const dateObj = new Date(date)
+  const nextDate = new Date(dateObj)
+  nextDate.setDate(nextDate.getDate() + 1)
+
+  const dayOfWeek = nextDate.getDay()
+  if (dayOfWeek === 6) {
+    nextDate.setDate(nextDate.getDate() + 2) // 周六 → 下周一
+  } else if (dayOfWeek === 0) {
+    nextDate.setDate(nextDate.getDate() + 1) // 周日 → 周一
+  }
+
+  let nextDateStr = nextDate.toISOString().split('T')[0]
+  let maxAttempts = 10
+  while (maxAttempts > 0 && isHolidaySync(nextDateStr)) {
+    nextDate.setDate(nextDate.getDate() + 1)
+    nextDateStr = nextDate.toISOString().split('T')[0]
+    maxAttempts--
+  }
+  return nextDateStr
+}
+
+/**
  * 获取前一个工作日（跳过周末和节假日）- 异步版本
  * @param date 当前日期
  * @returns Promise<string> 前一个工作日的日期字符串
