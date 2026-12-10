@@ -70,3 +70,10 @@
 
 ## 量化观察账户 & 删除语义（2026-09-20）
 - 量化观察= `holdingStore.holdings` 里 `source==='observe'` 的账户，和 ali/TX/JD 平级，单独显示。删除语义：任意处「删除这个基金」=从账户（持仓）移除全渠道一致。删持仓需保持「删基金=持仓+自选一起清」（`removeHolding` 末尾 `removeFromWatchlist`，`fundStore.removeFund` 末尾 `useHoldingStore().removeHolding`，互调幂等）。
+
+## QDII 重仓股解析（2026-12-09）
+- DEV 走 `/fund-detail/{code}.html`（Vite 代理），线上走 `FundMNInverstPosition` 移动端接口，两条解析路径必须同时改。
+- 东财详情页里 QDII 韩股/台股没有 `<a href>`，只有 `<div title>` + 第三列 `stockcode="stock_XXXXXX"`；只认 `<a>` 会漏掉（021662 只剩 3 只美股）。代码从 `stockcode` 属性取，名称取 `title`，市场号取 href 的 `0./1./116./105./106.`。
+- `resolveHoldingMarket()`：无明确市场号时**绝不按 6 位数字猜 A 股**——韩股 000660/005930、台股 2308 都是数字，猜错会显示同名 A 股涨跌幅；宁可 `market=''` 显示 `--`。移动端接口 `NEWTEXCH='--'` 同理。
+- 韩股/台股涨跌幅免费来源：东财 `push2.eastmoney.com/api/qt/stock/get`，secid 市场号 KRX=`177`、TWSE=`178`（东财 suggest 接口 `MktNum` 可查）；`ulist.np` 批量不支持这两个市场，必须单只查，`f170`÷100 是涨跌幅。代码按位数归 `kr`(6位)/`tw`(4位) 后，必须用返回 `f58` 名称 + `f57` 代码双重校验，防止 2330 撞日股。
+- 持仓持久化缓存 key 带版本（当前 `topholdings_persist_v3_*`）；解析规则或 market 语义变更必须升版，否则旧缓存会永久命中（`forceRefresh` 只清内存缓存）。

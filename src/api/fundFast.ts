@@ -50,13 +50,24 @@ export function clearFundCache(code: string): void {
   })
 }
 
+// [WHAT] 持仓持久化缓存 key 带版本号；结构/解析规则变化后必须升版，
+//       否则旧的残缺缓存（例如只有 3 只美股、或韩股/台股 market 为空）会一直命中。
+const TOP_HOLDINGS_CACHE_VERSION = 'v3'
+function topHoldingsPersistKey(code: string): string {
+  return `topholdings_persist_${TOP_HOLDINGS_CACHE_VERSION}_${code}`
+}
+
 // [WHAT] 清除指定基金的持仓缓存
 // [WHY] 只有用户手动刷新持仓页面时才调用此函数
 export function clearHoldingsCache(code: string): void {
   cache.delete(`topholdings_${code}`)
+  persistCache.delete(topHoldingsPersistKey(code))
+  persistCache.delete(`topholdings_persist_v2_${code}`)
   persistCache.delete(`topholdings_persist_${code}`)
-  // 同时从 localStorage 中删除
+  // 同时从 localStorage 中删除（含旧版本 key，避免遗留脏数据）
   if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(`fund_${topHoldingsPersistKey(code)}`)
+    localStorage.removeItem(`fund_topholdings_persist_v2_${code}`)
     localStorage.removeItem(`fund_topholdings_persist_${code}`)
   }
   console.log(`[clearHoldingsCache] ${code} - 持仓缓存已清除`)
@@ -793,6 +804,30 @@ export interface HoldingStock {
   market?: string
 }
 
+/**
+ * [WHAT] 根据东财市场号/代码形态推断行情市场。
+ * [WHY] QDII 持仓里韩股 000660、台股 2308 也是纯数字，不能按 A 股规则猜成 sz，
+ *       否则会拿到同名 A 股的错误涨跌幅。没有明确市场号时按位数归到 kr/tw，
+ *       真正拉行情时再用东财返回的名称做校验，校验不过就保持 '--'。
+ */
+function resolveHoldingMarket(code: string, exchange: string): string {
+  const ex = exchange && exchange !== '--' ? String(exchange).trim() : ''
+  if (ex === '116') return 'hk'
+  if (['105', '106', '107', '7'].includes(ex)) return 'us'
+  if (ex === '1') return 'sh'
+  if (ex === '0' || ex === '2') return 'sz'
+  if (/^[A-Z]{1,6}$/.test(code)) return 'us'
+  if (/^\d{5}$/.test(code)) return 'hk'
+  if (/^\d{6}$/.test(code)) return 'kr'
+  if (/^\d{4}$/.test(code)) return 'tw'
+  return ''
+}
+
+/** 名称归一化：只用于行情返回的名称校验，避免空格/标点差异误判 */
+function normalizeStockName(name: string): string {
+  return String(name || '').replace(/[\s·.,()（）\-—]/g, '').toLowerCase()
+}
+
 // [FIX] 同一只基金的持仓解析做在途去重。
 // [WHY] 估值刷新、自选页、全景页会同时问同一只基金的重仓股；旧代码每处各跑一整条
 //       「JSONP→pingzhongdata→行情」链路，叠加下面的默认占比重试循环就成了请求风暴。
@@ -823,7 +858,13 @@ async function doFetchTopHoldings(code: string, forceRefresh: boolean = false): 
     // 注意：不清除 persistCache，让持仓数据保持持久化
   }
 
-  const persisted = persistCache.get<HoldingStock[]>(`topholdings_persist_${code}`)
+  const persistCacheKey = topHoldingsPersistKey(code)
+  const persisted = persistCache.get<HoldingStock[]>(persistCacheKey)
+  if (!persisted) {
+    // [MIGRATE] 旧 key 可能存着残缺的 3 只美股，或韩股/台股 market 为空的 v2 数据，直接丢弃
+    persistCache.delete(`topholdings_persist_v2_${code}`)
+    persistCache.delete(`topholdings_persist_${code}`)
+  }
   if (persisted && persisted.length > 0) {
     const hasDefaultWeights = persisted.some(h => /^(15\.0|13\.5|12\.0|10\.5|9\.0|7\.5|6\.0|4\.5|3\.0|1\.5)%$/.test(h.weight))
     if (hasDefaultWeights) {
@@ -841,7 +882,7 @@ async function doFetchTopHoldings(code: string, forceRefresh: boolean = false): 
       }
       console.log(`[fetchTopHoldings] ${code} - 默认占比已冷却，重新从API获取...`)
       persistCache.set(retryMarkKey, Date.now())
-      persistCache.delete(`topholdings_persist_${code}`)
+      persistCache.delete(persistCacheKey)
     } else {
       console.log(`[fetchTopHoldings] ${code} - 使用缓存持仓数据，仅更新股票价格...`)
       const holdings = persisted.map(h => ({ ...h, change: null }))
@@ -860,12 +901,10 @@ async function doFetchTopHoldings(code: string, forceRefresh: boolean = false): 
     console.log(`[fetchTopHoldings] ${code} - 从网页解析成功，获取${holdingsFromApi.length}只股票`)
     // [FIX] 拿到真实权重就撤销默认占比重试标记，恢复正常的持久缓存路径
     persistCache.delete(`topholdings_default_at_${code}`)
-    persistCache.set(`topholdings_persist_${code}`, holdingsFromApi)
     const needQuotes = holdingsFromApi.filter(h => h.market)
     if (needQuotes.length > 0) {
       await fetchStockQuotes(needQuotes)
     }
-    const persistCacheKey = `topholdings_persist_${code}`
     persistCache.set(persistCacheKey, holdingsFromApi.map(h => ({ ...h })))
     cache.set(cacheKey, holdingsFromApi, CACHE_TTL.NET_VALUE)
     return holdingsFromApi
@@ -1111,7 +1150,6 @@ async function doFetchTopHoldings(code: string, forceRefresh: boolean = false): 
     await fetchStockQuotes(needQuotes)
   }
 
-  const persistCacheKey = `topholdings_persist_${code}`
   persistCache.set(persistCacheKey, holdings.map(h => ({ ...h })))
   // [FIX] fallback 出来的递减占比是降级值，打上标记让下次调用走冷却，不再无限重拉
   persistCache.set(`topholdings_default_at_${code}`, Date.now())
@@ -1144,15 +1182,13 @@ async function fetchHoldingsFromMobileApi(code: string): Promise<HoldingStock[]>
 
     return stocks.slice(0, 10).map((item: any) => {
       const stockCode = String(item.GPDM || '')
-      const exchange = String(item.NEWTEXCH || item.TEXCH || '')
-      let market = ''
-      if (exchange === '116' || /^\d{5}$/.test(stockCode)) market = 'hk'
-      else if (['105', '106', '107'].includes(exchange) || /^[A-Z]{1,6}$/.test(stockCode)) market = 'us'
-      else if (/^\d{6}$/.test(stockCode)) {
-        market = stockCode.startsWith('6') || stockCode.startsWith('9')
-          ? 'sh'
-          : (stockCode.startsWith('4') || stockCode.startsWith('8') ? 'bj' : 'sz')
-      }
+      // [FIX] 韩股/台股的 NEWTEXCH 是 '--'，旧逻辑按 6 位数字猜成 A 股，
+      //       会把 000660 显示成 A 股超声电子的涨跌幅。无明确市场号时不猜 A 股。
+      const newExchange = String(item.NEWTEXCH ?? '').trim()
+      const exchange = newExchange && newExchange !== '--'
+        ? newExchange
+        : String(item.TEXCH ?? '').trim()
+      const market = resolveHoldingMarket(stockCode, exchange)
       return {
         code: stockCode,
         name: String(item.GPJC || ''),
@@ -1243,53 +1279,48 @@ async function fetchTopHoldingsFromApi(code: string): Promise<HoldingStock[]> {
       const cells = row.querySelectorAll('td')
       if (cells.length < 2) continue
 
+      const firstCell = cells[0]
+      const link = firstCell.querySelector('a[href]')
+      const titleEl = firstCell.querySelector('[title]')
+
+      // [FIX] QDII 的韩股/台股在东财页面里是 <div title="...">，没有 <a href>；
+      //       旧代码只认 <a>，所以 021662 只解析出 TSM/ASML/AMD 三只美股。
+      const stockName = (
+        link?.getAttribute('title') ||
+        titleEl?.getAttribute('title') ||
+        link?.textContent ||
+        firstCell.textContent ||
+        ''
+      ).trim()
+
       let stockCode = ''
-      let stockName = ''
-      let stockWeight = ''
-      let market = ''
-
-      const linkCell = cells[0].querySelector('a')
-      if (linkCell) {
-        const href = linkCell.getAttribute('href') || ''
-        const codeMatch = href.match(/\/r\/([^\/]+)$/)
-        if (codeMatch) {
-          const rawCode = codeMatch[1]
-          if (rawCode.startsWith('1.')) {
-            stockCode = rawCode.substring(2)
-            market = 'sh'
-          } else if (rawCode.startsWith('0.')) {
-            stockCode = rawCode.substring(2)
-            market = 'sz'
-          } else if (rawCode.startsWith('116.')) {
-            stockCode = rawCode.substring(4)
-            market = 'hk'
-          } else if (rawCode.startsWith('105.')) {
-            stockCode = rawCode.substring(4)
-            market = 'us'
-          } else {
-            stockCode = rawCode
-          }
-        }
-        stockName = linkCell.textContent?.trim() || ''
-      }
-
-      if (cells.length >= 2) {
-        const weightText = cells[1].textContent?.trim() || ''
-        const weightMatch = weightText.match(/([\d.]+)%/)
-        if (weightMatch) {
-          stockWeight = `${weightMatch[1]}%`
+      let exchange = ''
+      const href = link?.getAttribute('href') || ''
+      const hrefMatch = href.match(/\/r\/([^/?]+)/)
+      if (hrefMatch) {
+        const rawCode = hrefMatch[1]
+        const dotIndex = rawCode.lastIndexOf('.')
+        if (dotIndex > 0) {
+          exchange = rawCode.substring(0, dotIndex)
+          stockCode = rawCode.substring(dotIndex + 1)
+        } else {
+          stockCode = rawCode
         }
       }
-
-      if (!market && stockCode) {
-        if (/^\d{6}$/.test(stockCode)) {
-          market = stockCode.startsWith('6') || stockCode.startsWith('9') ? 'sh' : ((stockCode.startsWith('4') || stockCode.startsWith('8')) ? 'bj' : 'sz')
-        } else if (/^\d{5}$/.test(stockCode)) {
-          market = 'hk'
-        } else if (/^[A-Z]{1,6}$/.test(stockCode)) {
-          market = 'us'
-        }
+      if (!stockCode) {
+        const stockAttr = row.getAttribute('stockcode')
+          || row.querySelector('[stockcode]')?.getAttribute('stockcode')
+          || ''
+        const attrMatch = stockAttr.match(/^stock_(.+)$/)
+        if (attrMatch) stockCode = attrMatch[1]
       }
+
+      // 无明确市场号时不猜 A 股：韩股 000660、台股 2308 都是纯数字，猜错会显示错涨跌幅
+      const market = resolveHoldingMarket(stockCode, exchange)
+
+      const weightText = cells[1].textContent?.trim() || ''
+      const weightMatch = weightText.match(/([\d.]+)%/)
+      const stockWeight = weightMatch ? `${weightMatch[1]}%` : ''
 
       if (stockCode && stockName && stockWeight) {
         holdings.push({ code: stockCode, name: stockName, weight: stockWeight, change: null, market })
@@ -1328,12 +1359,43 @@ async function fetchStockQuotes(holdings: HoldingStock[]) {
   const cnHoldings = pending.filter(h => ['sh', 'sz', 'bj'].includes(h.market || ''))
   const hkHoldings = pending.filter(h => h.market === 'hk')
   const usHoldings = pending.filter(h => h.market === 'us')
+  const krHoldings = pending.filter(h => h.market === 'kr')
+  const twHoldings = pending.filter(h => h.market === 'tw')
 
   await Promise.all([
     fetchCNStockQuotes(cnHoldings),
     fetchHKStockQuotes(hkHoldings),
-    fetchUSStockQuotes(usHoldings)
+    fetchUSStockQuotes(usHoldings),
+    fetchEastmoneyGlobalQuotes(krHoldings, '177'),
+    fetchEastmoneyGlobalQuotes(twHoldings, '178')
   ])
+}
+
+/**
+ * [WHAT] 通过东财单只行情接口补韩股(177)/台股(178)涨跌幅。
+ * [WHY] 批量 ulist.np 不支持这两个市场；单只 stock/get 免费、支持 CORS/JSONP，
+ *       项目已有 push2Fetch 可直接复用。用 f58 名称校验防止 2330 之类代码撞到日股。
+ */
+async function fetchEastmoneyGlobalQuotes(holdings: HoldingStock[], marketCode: '177' | '178') {
+  if (holdings.length === 0) return
+
+  await Promise.all(holdings.map(async h => {
+    try {
+      const url = `https://push2.eastmoney.com/api/qt/stock/get?secid=${marketCode}.${h.code}&fields=f43,f57,f58,f59,f169,f170`
+      const data = await push2Fetch<any>(url, { timeout: 8000, retries: 1 })
+      const info = data?.data
+      if (!info || String(info.f57 || '') !== String(h.code)) return
+
+      const expectedName = normalizeStockName(h.name)
+      const actualName = normalizeStockName(String(info.f58 || ''))
+      if (expectedName && actualName && expectedName !== actualName) return
+
+      const change = Number(info.f170)
+      if (!Number.isFinite(change)) return
+      h.change = change / 100
+      rememberQuote(h)
+    } catch { /* 行情失败就保持 '--'，不影响持仓展示 */ }
+  }))
 }
 
 async function fetchCNStockQuotes(holdings: HoldingStock[]) {
