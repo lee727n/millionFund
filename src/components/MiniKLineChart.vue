@@ -1019,7 +1019,6 @@ function drawChart() {
     } else if (data.type === 'ttrade') {
       const t = data.ttrade
       const isBuy = data.ttradeType === 'buy'
-      const isProfit = t.profit >= 0
       borderColor = '#a855f7'
       const pointNav = isBuy ? t.buyNetValue : t.sellNetValue
       const costLine = buildCostDiffLine(pointNav, props.costNavValue, colors.upColor, colors.downColor)
@@ -1027,10 +1026,28 @@ function drawChart() {
         { text: `${isBuy ? '做T买入' : '做T卖出'} ${isBuy ? t.buyDate : t.sellDate}` },
         { text: `金额: ${(isBuy ? t.buyAmount : t.sellAmount).toFixed(2)} 元` },
         costLine ?? { text: `净值: ${pointNav.toFixed(4)}` },
-        { text: `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`, color: isProfit ? colors.upColor : colors.downColor },
-        { text: `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`, color: isProfit ? colors.upColor : colors.downColor },
-        { text: `持有天数: ${t.holdingDays} 天` },
       ]
+      if (isBuy) {
+        // [WHAT] 做T买入紫点：保持原有做T收益/收益率/持有天数展示不变
+        const isProfit = t.profit >= 0
+        lines.push(
+          { text: `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`, color: isProfit ? colors.upColor : colors.downColor },
+          { text: `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`, color: isProfit ? colors.upColor : colors.downColor },
+          { text: `持有天数: ${t.holdingDays} 天` },
+        )
+      } else {
+        // [WHAT] 做T卖出紫点：不显示做T收益/持有天数，只显示「卖出净值 → 最新估值/净值」的收益率
+        // [WHY] 与普通交易点「涨幅」同口径：基准取该卖出点的净值，最新值优先实时估值、盘后用最后一根净值兜底。
+        const perfSeries = getFilteredData()
+        const latestValue = (rt.value?.currentValue && rt.value.currentValue > 0)
+          ? rt.value.currentValue
+          : (perfSeries[perfSeries.length - 1]?.value ?? 0)
+        const gainPct = pointNav > 0 ? ((latestValue - pointNav) / pointNav) * 100 : 0
+        lines.push({
+          text: `收益率: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%`,
+          color: gainPct >= 0 ? colors.upColor : colors.downColor,
+        })
+      }
     }
 
     // [SHARED] 统一走公共 tooltip 绘制（测量/定位/背景/边框/逐行染色）

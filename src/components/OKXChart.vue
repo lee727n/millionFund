@@ -1450,7 +1450,7 @@ function drawTradeMarkers(
     }, style)
   }
 
-  // [WHY] T交易紫色点悬停提示：显示买入/卖出详情和做T盈亏（第三行「净值」改「本差」）
+  // [WHY] T交易紫色点悬停提示：买入点保留做T盈亏；卖出点只显示「卖出净值 → 最新估值/净值」的收益率（第三行「净值」改「本差」）
   if (hoveredTTrade && mousePos.value) {
     const t = hoveredTTrade
     const isBuy = hoveredTTradeType === 'buy'
@@ -1460,17 +1460,33 @@ function drawTradeMarkers(
 
     const x = toX(pointIndex)
     const y = toY(valueGetter(data[pointIndex]!))
-    const isProfit = t.profit >= 0
     const pointNav = isBuy ? t.buyNetValue : t.sellNetValue
     const costLine = buildCostDiffLine(pointNav, props.costNavValue, colors.upColor, colors.downColor)
     const lines: TooltipLine[] = [
       { text: `${isBuy ? '🟣 做T买入' : '🟣 做T卖出'} ${pointDate}` },
       { text: `金额: ${(isBuy ? t.buyAmount : t.sellAmount).toFixed(2)} 元` },
       costLine ?? { text: `净值: ${pointNav.toFixed(4)}` },
-      { text: `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`, color: isProfit ? '#22c55e' : '#ef4444' },
-      { text: `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`, color: isProfit ? '#22c55e' : '#ef4444' },
-      { text: `持有天数: ${t.holdingDays} 天` },
     ]
+    if (isBuy) {
+      // [WHAT] 做T买入紫点：保持原有做T收益/收益率/持有天数展示不变
+      const isProfit = t.profit >= 0
+      lines.push(
+        { text: `做T收益: ${isProfit ? '+' : ''}${t.profit.toFixed(2)} 元`, color: isProfit ? '#22c55e' : '#ef4444' },
+        { text: `收益率: ${isProfit ? '+' : ''}${t.returnRate.toFixed(2)}%`, color: isProfit ? '#22c55e' : '#ef4444' },
+        { text: `持有天数: ${t.holdingDays} 天` },
+      )
+    } else {
+      // [WHAT] 做T卖出紫点：不显示做T收益/持有天数，只显示「卖出净值 → 最新估值/净值」的收益率
+      // [WHY] 与普通交易点「涨幅」同口径：基准取卖出点净值，最新值优先 props.realtimeValue、盘后最后一根净值兜底。
+      const latestValue = (props.realtimeValue && props.realtimeValue > 0)
+        ? props.realtimeValue
+        : (filteredData.value[filteredData.value.length - 1]?.value ?? 0)
+      const gainPct = pointNav > 0 ? ((latestValue - pointNav) / pointNav) * 100 : 0
+      lines.push({
+        text: `收益率: ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(2)}%`,
+        color: gainPct >= 0 ? colors.upColor : colors.downColor,
+      })
+    }
 
     // [SHARED] 统一走公共 tooltip 绘制；做T边框保持紫色（OKX 用 #8b5cf6，与 Mini 的 #a855f7 各自原样）
     const style: TooltipStyle = {
