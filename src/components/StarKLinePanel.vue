@@ -14,6 +14,7 @@ import { useFundValuation, type FundValuationData } from '@/composables/useFundV
 import { getCalendarDateStr } from '@/utils/navDate'
 import { isHolidaySync } from '@/utils/holiday'
 import { useFundUpdateStatus } from '@/composables/useFundUpdateStatus'
+import { useThemeStore } from '@/stores/theme'
 
 type Period = '1m' | '3m' | '6m' | '1y'
 
@@ -79,6 +80,11 @@ const props = withDefaults(defineProps<{
    *       交易中=灰 / 未更新=灰(与交易中同色) / 已更新=柔白(比纯白暗、不刺眼)。默认关，仅星标页开启，避免污染全景大屏密集布局。
    */
   showUpdateStatus?: boolean
+  /**
+   * [WHAT] 是否在图表区上方显示「账户配色」图例（支付宝蓝 / 腾讯白 / 京东土黄）
+   * [WHY] 用户要按账户给每张卡片染色以便一眼区分，图例负责说明颜色↔账户的对应关系；默认开，需要极简布局的父层可关
+   */
+  showAccountLegend?: boolean
 }>(), {
   columns: 2,
   period: '3m',
@@ -96,12 +102,18 @@ const props = withDefaults(defineProps<{
   minItemWidth: 0,
   showQdiiFilter: true,
   showUpdateStatus: false,
+  showAccountLegend: true,
 })
 
 const emit = defineEmits<{ 'update:period': [Period] }>()
 
 const router = useRouter()
 const holdingStore = useHoldingStore()
+const themeStore = useThemeStore()
+// [WHAT] 京东色跟随「实际生效的主题」：auto 模式跟随系统/用户选择，与 MiniKLineChart.getColors() 的 hs300 色一致
+const effectiveDark = computed(() =>
+  props.colorScheme === 'dark' || (props.colorScheme === 'auto' && themeStore?.actualTheme === 'dark')
+)
 // [WHAT] 只有父层没给 liveData 时才自己拉一份（独立星标页就是这种用法）
 const ownValuation = useFundValuation()
 
@@ -209,7 +221,7 @@ const { fundUpdateStatus } = useFundUpdateStatus()
 // [WHY] 用户清仓并删除持仓后，星标K线仍想继续关注这只基金。这些字段原本只从 holdingStore 推导，
 //       持仓一删就全空；现在删除持仓只清 holdingStore，星标快照保留，靠快照继续显示。
 const fundInfoMap = computed(() => {
-  const m = new Map<string, { name: string; marketValue?: number; returnRate?: number; costNavValue?: number }>()
+  const m = new Map<string, { name: string; marketValue?: number; returnRate?: number; costNavValue?: number; source?: string }>()
   const holdings = new Map<string, any>((holdingStore.holdings || []).map((h: any) => [h.code, h]))
   for (const code of starredList.value) {
     const h = holdings.get(code)
@@ -220,18 +232,41 @@ const fundInfoMap = computed(() => {
         marketValue: h.marketValue,
         returnRate: h.addedGain,
         costNavValue: h.buyNetValue,
+        source: h.source,
       })
     } else {
-      // [FIX] 持仓删了也继续显示：用星标快照里的名称 / 累计涨跌幅 / 成本线
+      // [FIX] 持仓删了也继续显示：用星标快照里的名称 / 累计涨跌幅 / 成本线 / 账户
       m.set(code, {
         name: meta?.name || '',
         returnRate: meta?.addedGain,
         costNavValue: meta?.buyNetValue,
+        source: meta?.source,
       })
     }
   }
   return m
 })
+
+// ========== 账户配色（卡片 1px 描边 + 图例）==========
+// [WHAT] 3 个账户各一色：支付宝蓝(#1677FF) / 腾讯白(#fff) / 京东土黄(HS300 同色系)
+// [WHY] 用户要「一眼从图里区分基金属于哪个账户」；与持仓列分组顺序(ali→TX→JD)同一口径。
+//       色值走 CSS 变量，深色主题的京东色提亮一档，保证两种主题都看得清。
+// [NOTE] source 取值：ali=支付宝 / TX=腾讯 / JD=京东；observe/其他不着色（不属于这 3 个实盘账户）
+const ACCOUNT_VAR: Record<string, string> = {
+  ali: 'var(--acct-ali)',
+  TX: 'var(--acct-tx)',
+  JD: 'var(--acct-jd)',
+}
+/** [WHAT] 该基金卡片描边颜色；非 3 个实盘账户返回 null（用默认边框） */
+function accountBorderColor(code: string): string | null {
+  const src = fundInfoMap.value.get(code)?.source
+  return src ? (ACCOUNT_VAR[src] ?? null) : null
+}
+const accountLegend = [
+  { key: 'ali', label: '支付宝', cssVar: 'var(--acct-ali)' },
+  { key: 'TX', label: '腾讯', cssVar: 'var(--acct-tx)' },
+  { key: 'JD', label: '京东', cssVar: 'var(--acct-jd)' },
+]
 
 // ========== 列表 / 数据加载 ==========
 // [WHAT] 账户分组顺序：支付宝 → 腾讯 → 京东 → 其他 → 量化观察
@@ -506,7 +541,7 @@ const itemStyle = computed(() => ({ aspectRatio: props.aspectRatio }))
 </script>
 
 <template>
-  <div class="skp" :class="{ 'skp-dark': colorScheme === 'dark' }">
+  <div class="skp" :class="{ 'skp-dark': colorScheme === 'dark', 'skp-acct-dark': effectiveDark }">
     <!--
       头部：默认渲染自带工具条；父层（全景大屏）可以传 #toolbar 换成自己的一行头部，
       作用域参数给到周期、数量、估值/净值基准，避免父层再写一套状态
@@ -562,6 +597,14 @@ const itemStyle = computed(() => ({ aspectRatio: props.aspectRatio }))
       </div>
     </slot>
 
+    <!-- 账户配色图例（3 个实盘账户；手机/全景/独立页共用同一组件，一处即可全生效） -->
+    <div v-if="showAccountLegend && displayList.length > 0" class="skp-acct-legend">
+      <span class="skp-acct-legend-title">账户</span>
+      <span v-for="a in accountLegend" :key="a.key" class="skp-acct-legend-item">
+        <i class="skp-acct-legend-dot" :style="{ background: a.cssVar }"></i>{{ a.label }}
+      </span>
+    </div>
+
     <!-- 图表区 -->
     <div class="skp-body">
       <div v-if="displayList.length === 0" class="skp-empty">
@@ -581,7 +624,12 @@ const itemStyle = computed(() => ({ aspectRatio: props.aspectRatio }))
       </div>
 
       <div v-else class="skp-grid" :style="gridStyle">
-        <div v-for="code in displayList" :key="code" class="skp-item" :style="itemStyle">
+        <div
+          v-for="code in displayList"
+          :key="code"
+          class="skp-item"
+          :style="[itemStyle, accountBorderColor(code) ? { borderColor: accountBorderColor(code)! } : {}]"
+        >
           <div v-if="showControls" class="skp-item-controls">
             <button v-if="showDetail" class="skp-ctrl-btn" @click="goDetail(code)" title="查看详情">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -629,6 +677,10 @@ const itemStyle = computed(() => ({ aspectRatio: props.aspectRatio }))
   --skp-muted: var(--text-secondary, #8b939e);
   --skp-border: var(--border-light, #e5e7eb);
   --skp-active: var(--color-primary, #3b82f6);
+  /* 账户配色：支付宝=图标蓝 / 腾讯=图标白 / 京东=图表土黄(HS300 色) */
+  --acct-ali: #1677ff;
+  --acct-tx: #ffffff;
+  --acct-jd: #c98a00;
 
   display: flex;
   flex-direction: column;
@@ -645,6 +697,11 @@ const itemStyle = computed(() => ({ aspectRatio: props.aspectRatio }))
   --skp-muted: #848e9c;
   --skp-border: rgba(255, 255, 255, 0.08);
   --skp-active: #4d8bff;
+}
+
+/* [WHAT] 实际生效深底时（含 auto 跟随系统/用户深色），HS300 土黄统一提亮到 #f0b90b，与 MiniKLineChart 深色主题一致 */
+.skp-acct-dark {
+  --acct-jd: #f0b90b;
 }
 
 /* ========== 工具条 ========== */
@@ -761,6 +818,30 @@ const itemStyle = computed(() => ({ aspectRatio: props.aspectRatio }))
   background: var(--skp-active);
   border-color: var(--skp-active);
   box-shadow: 0 0 4px var(--skp-active);
+}
+
+/* ========== 账户配色图例 ========== */
+.skp-acct-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 4px 8px 2px;
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--skp-muted);
+}
+.skp-acct-legend-title { color: var(--skp-muted); opacity: 0.8; }
+.skp-acct-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.skp-acct-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+  /* 白点在浅色主题下需要有描边才看得见 */
+  border: 1px solid var(--skp-border);
 }
 
 /* ========== 图表区 ========== */
