@@ -118,7 +118,7 @@ function withConcurrencyControl<T>(fn: () => Promise<T>): Promise<T> {
 // 新版：前一个 Promise resolve 后才调下一个，彻底隔离全局变量
 let pingzhongChain: Promise<any> = Promise.resolve()
 
-function runPingzhongSerialized<T>(fn: () => Promise<T>): Promise<T> {
+export function runPingzhongSerialized<T>(fn: () => Promise<T>): Promise<T> {
   const next = pingzhongChain.then(() => fn())
   pingzhongChain = next.catch(() => { }) // 吞掉错误不阻塞队列
   return next

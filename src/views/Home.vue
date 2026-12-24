@@ -26,6 +26,7 @@ import { resolveFundValue, type FundValueResult } from '@/utils/fundValue'
 import { getCalendarDateStr } from '@/utils/navDate'
 import FundCard from '@/components/FundCard.vue'
 import FundGridItem from '@/components/FundGridItem.vue'
+import StrategyAnalysisPanel from '@/components/StrategyAnalysisPanel.vue'
 import riseW from '@/assets/riseW.jpg'
 import downW from '@/assets/downW.jpg'
 import aliIcon from '@/assets/ali.jpg'
@@ -992,6 +993,9 @@ const tradingStatus = computed(() => {
 const globalIndices = ref<GlobalIndex[]>([])
 const showGlobalIndices = ref(false)
 
+// [WHAT] 策略分析面板刷新信号：首页 60s 自动刷新/手动刷新时自增，面板内部交易时段重拉实时指数
+const strategyRefreshTick = ref(0)
+
 // [WHAT] 北美产业板块（移动端首页展示，数据复用 usSector）
 const usSectorOverview = ref<UsSectorOverview | null>(null)
 const usSectorDetailModal = ref<{ open: boolean; sector: UsSectorData | null }>({ open: false, sector: null })
@@ -1556,6 +1560,9 @@ async function refreshData() {
     // 刷新持仓趋势中的基金数据
     await holdingStore.refreshEstimates()
 
+    // [WHAT] 策略分析模块跟着首页刷新（交易时段重拉实时指数，非交易时段复用同日缓存）
+    strategyRefreshTick.value++
+
     // [WHAT] 手机端也执行「今天到期」的定投（云端协调，与电脑端共用同一份去重台账，不会重复扣款）
     // [WHY] 用户要求：在外面只用手机扣费；回来电脑端从云端恢复即可完全恢复数据。
     //       放在持仓估值刷新之后，保证买入价用的是最新净值/估值。
@@ -2093,6 +2100,10 @@ function handleNameClick(code: string, name: string) {
           </div>
         </div>
         </div><!-- /.home-holdings-mobile -->
+      </div>
+      <!-- 📊 R移动分位策略（移动端首页，复用全景策略分析面板，位于北美产业上方） -->
+      <div class="strategy-home-wrap mobile-only">
+        <StrategyAnalysisPanel :refresh-tick="strategyRefreshTick" />
       </div>
             <!-- 北美产业（移动端首页，框架同全球主要指数，内部样式参考全景大屏北美产业） -->
       <div class="us-sector-overview mobile-only" v-if="usSectorOverview && usSectorOverview.sectors.length > 0">
@@ -4754,6 +4765,12 @@ function handleNameClick(code: string, name: string) {
   /* 含手机版持仓容器的 market-overview：顶部内边距缩小一半（原 12px → 6px） */
   .market-overview:has(.home-holdings-mobile) {
     padding-top: 6px;
+  }
+
+  /* 移动端：R移动分位策略卡片（复用全景 StrategyAnalysisPanel，宽度与北美产业对齐） */
+  .mobile-only.strategy-home-wrap {
+    display: block;
+    margin: 12px 4px;
   }
 
   /* 移动端：北美产业紧凑间距，与全球主要指数保持一致 */

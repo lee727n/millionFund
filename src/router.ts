@@ -67,6 +67,13 @@ const router = createRouter({
       meta: { title: '星标K线', keepAlive: true }
     },
     {
+      // [WHAT] R移动分位策略曲线详情页（1/3/5/10年切换 + 自定义基金曲线）
+      path: '/strategy-curve',
+      name: 'strategy-curve',
+      component: () => import('@/views/StrategyCurve.vue'),
+      meta: { title: 'R策略曲线分析' }
+    },
+    {
       // [WHAT] 手机版专属星标K线页：一行两个图，顶部只留安全区 + 两行头部，其余全给 K 线
       path: '/m/star-kline',
       name: 'mobile-star-kline',

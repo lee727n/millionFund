@@ -21,6 +21,7 @@ declare module 'vue' {
     RouterView: typeof import('vue-router')['RouterView']
     ScreenshotImport: typeof import('./src/components/ScreenshotImport.vue')['default']
     StarKLinePanel: typeof import('./src/components/StarKLinePanel.vue')['default']
+    StrategyAnalysisPanel: typeof import('./src/components/StrategyAnalysisPanel.vue')['default']
     VanButton: typeof import('vant/es')['Button']
     VanCell: typeof import('vant/es')['Cell']
     VanCheckbox: typeof import('vant/es')['Checkbox']

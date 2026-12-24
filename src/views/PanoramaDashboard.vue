@@ -31,6 +31,7 @@ import BackupActions from '@/components/BackupActions.vue'
 import FundName from '@/components/FundName.vue'
 import AccountReturnCurve from '@/components/AccountReturnCurve.vue'
 import IndexTimeShareChart from '@/components/IndexTimeShareChart.vue'
+import StrategyAnalysisPanel from '@/components/StrategyAnalysisPanel.vue'
 import { useTabbar } from '@/composables/useTabbar'
 import { fetchUsSectorOverview, type UsSectorOverview, type UsSectorData } from '@/api/usSector'
 
@@ -162,6 +163,8 @@ function toggleAutoRefresh() {
 
 // 刷新闪动标记：每次刷新后递增，触发 fm-today 动画
 const flashTick = ref(0)
+// [WHAT] 策略分析面板刷新信号：全景手动/自动刷新时自增，面板内部同日走缓存
+const strategyRefreshTick = ref(0)
 const flashActive = ref(false)
 watch(flashTick, async () => {
   flashActive.value = false
@@ -265,9 +268,9 @@ function onDragEnd() {
 }
 
 // ============ 列内模块垂直拖拽调整 ============
-// [WHAT] 列3（美区+AI追踪）、列4（量化观察+AI分析+交易记录）内部模块高度可上下拖拽
+// [WHAT] 列3（策略分析+美区+AI追踪）、列4（量化观察+AI分析+交易记录）内部模块高度可上下拖拽
 // [HOW] 类似水平拖拽，用 flexBasis 百分比控制，拖拽时调整相邻两模块比例
-// 列3模块: 0=美区产业 1=AI追踪
+// 列3模块: 0=策略分析 1=美区产业 2=AI追踪
 // 列4模块: 0=量化观察 1=AI交易分析 2=交易记录
 // [WHAT] 高度比例从 localStorage 读取，拖拽结束后落盘，避免每次重拖
 const savedModuleHeights = getPanoramaModuleHeights()
@@ -1108,6 +1111,9 @@ async function refreshAll(forceRefresh: boolean = false) {
 
     // 3.5 刷新美区产业板块（并发，不阻塞主流程）
     loadUsSector()
+
+    // 3.6 策略分析面板跟着刷新（同日走缓存，不重复拉 JSONP）
+    strategyRefreshTick.value++
 
     // 4. K线全景列跟着刷
     // [WHAT] 实时估值已经由上面的 loadFundData → liveFundData 自动带过去（图会自己重绘）；
@@ -2081,10 +2087,23 @@ const aiLiveIsNavMap = computed(() => {
         @touchstart="onResizerTouchStart($event, 1)"
       ><div class="col-resizer-handle"></div></div>
 
-      <!-- ========== 中列：美区产业板块 + AI追踪 ========== -->
+      <!-- ========== 中列：策略分析 + 美区产业板块 + AI追踪 ========== -->
       <section class="col col-center" :style="colStyle(2)" ref="colCenterRef">
+        <!-- 策略分析（R策略滚动分位版：当前 R 值、应有持仓、规则、最近切换） -->
+        <div class="panel-block panel-block-strategy" :style="rowStyle(3, 0)">
+          <StrategyAnalysisPanel :refresh-tick="strategyRefreshTick" />
+        </div>
+
+        <!-- 垂直拖拽分隔条：策略分析 | 美区产业 -->
+        <div
+          class="row-resizer"
+          :class="{ active: draggingRowResizer?.col === 3 && draggingRowResizer?.index === 0 }"
+          @mousedown="onRowResizerMouseDown($event, 3, 0)"
+          @touchstart="onRowResizerTouchStart($event, 3, 0)"
+        ><div class="row-resizer-handle"></div></div>
+
         <!-- 美区产业板块（简洁版，无涨跌统计） -->
-        <div class="panel-block panel-block-us-sector" :style="rowStyle(3, 0)">
+        <div class="panel-block panel-block-us-sector" :style="rowStyle(3, 1)">
           <div class="panel-header">
             <span class="panel-title">🌎 北美产业</span>
             <span class="panel-sub" v-if="usSectorOverview">{{ usSectorOverview.updateTime }}</span>
@@ -2114,13 +2133,13 @@ const aiLiveIsNavMap = computed(() => {
         <!-- 垂直拖拽分隔条：美区产业 | AI追踪 -->
         <div
           class="row-resizer"
-          :class="{ active: draggingRowResizer?.col === 3 && draggingRowResizer?.index === 0 }"
-          @mousedown="onRowResizerMouseDown($event, 3, 0)"
-          @touchstart="onRowResizerTouchStart($event, 3, 0)"
+          :class="{ active: draggingRowResizer?.col === 3 && draggingRowResizer?.index === 1 }"
+          @mousedown="onRowResizerMouseDown($event, 3, 1)"
+          @touchstart="onRowResizerTouchStart($event, 3, 1)"
         ><div class="row-resizer-handle"></div></div>
 
         <!-- AI 追踪 -->
-        <div class="panel-block panel-block-tracking" :style="rowStyle(3, 1)">
+        <div class="panel-block panel-block-tracking" :style="rowStyle(3, 2)">
           <div class="panel-header">
             <span class="panel-title">🤖 AI 追踪</span>
             <span class="panel-sub">{{ aiTrackStats.success }}/{{ aiTrackStats.total }} 成功</span>
@@ -3906,6 +3925,18 @@ const aiLiveIsNavMap = computed(() => {
   flex-direction: column;
   gap: 0;
   overflow: hidden;
+}
+
+/* 策略分析：列3顶部，高度由 rowStyle(3,0) 控制，可上下拖拽 */
+.panel-block-strategy {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.panel-block-strategy > * {
+  flex: 1;
+  min-height: 0;
 }
 
 /* 美区产业板块：占列2上半 */

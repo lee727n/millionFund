@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>R策略（创业板/中证红利）靠谱性推理 · 2026-12-23</title>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
+<style>
+  :root { --bg:#f7f8fa; --card:#ffffff; --ink:#1f2430; --sub:#5b6472; --line:#e6e9ef; --growth:#0f9d8a; --dividend:#6b56b8; --warn:#c8503c; --gold:#f2b632; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; line-height:1.7; }
+  .wrap { max-width:1080px; margin:0 auto; padding:28px 20px 60px; }
+  h1 { font-size:26px; margin:0 0 6px; }
+  h2 { font-size:19px; margin:34px 0 12px; padding-left:11px; border-left:4px solid var(--gold); }
+  h3 { font-size:15px; margin:20px 0 8px; color:var(--ink); }
+  .meta { color:var(--sub); font-size:13px; margin-bottom:22px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin:14px 0; }
+  .tldr { border:1px solid #f0dfb0; background:linear-gradient(180deg,#fffaf0,#fff); border-radius:12px; padding:20px 22px; }
+  .tldr .verdict { font-size:20px; font-weight:700; margin:0 0 8px; }
+  .tldr .verdict em { font-style:normal; color:var(--warn); }
+  .tldr p { margin:6px 0; }
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .kpi .lab { font-size:12px; color:var(--sub); }
+  .kpi .val { font-size:24px; font-weight:700; margin:2px 0; }
+  .kpi .note { font-size:12px; color:var(--sub); }
+  .row { display:flex; gap:14px; flex-wrap:wrap; }
+  .col { flex:1 1 320px; }
+  .chart { width:100%; height:360px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin:10px 0; }
+  th,td { border:1px solid var(--line); padding:8px 10px; text-align:left; vertical-align:top; }
+  th { background:#f2f4f8; font-weight:600; }
+  tr:nth-child(even) td { background:#fafbfd; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:20px; font-size:12px; font-weight:600; }
+  .tag.ok { background:#e6f6f1; color:#0b7d6d; }
+  .tag.bad { background:#fdecea; color:#b8432f; }
+  .tag.mid { background:#f3effc; color:#6049a8; }
+  ul { margin:8px 0; padding-left:20px; }
+  li { margin:7px 0; }
+  .src { font-size:12px; color:var(--sub); margin-top:6px; }
+  .disc { margin-top:34px; padding:14px 16px; border:1px solid var(--line); border-radius:10px; font-size:12px; color:var(--sub); background:#fff; }
+  .up { color:#d64545; } .down { color:#2e9e6b; }
+  @media (max-width:760px){ .grid3{grid-template-columns:1fr;} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>R 策略靠谱吗？——一次逐条推理</h1>
+  <div class="meta">标的：创业板指 399006 / 中证红利 000922 · 数据截至 2026-12-23 收盘 · 分析日期 2026-12-23</div>
+
+  <div class="tldr">
+    <div class="verdict">结论：<em>思路有依据，但这个具体版本不建议照抄。</em></div>
+    <p><b>靠谱的部分</b>：R = 创业板价格指数 ÷ 中证红利价格指数，本质是把"成长 vs 红利"的风格跷跷板量化成一根相对估值尺。两者收益率相关性中位数不到 0.6，A 股风格确实长期均值回归，底层逻辑不是伪科学。</p>
+    <p><b>不靠谱的部分</b>：截图把阈值定在 <b>0.35 / 0.60</b>（网上经典版本是 0.30 / 0.70），并配合"全仓二选一 + 中间区间不动"。这套参数几乎必然是<b>事后拟合</b>出来的：历史上独立触发只有个位数，信号偏早、无分红口径漂移、全仓扛回撤能力差，且两端同贵/同跌时完全失效。</p>
+    <p><b>合理定位</b>：当"再平衡刻度 / 风格拥挤度仪表盘"用，不要当"全自动择时开关"用。</p>
+  </div>
+
+  <div class="grid3" style="margin-top:16px;">
+    <div class="kpi"><div class="lab">当前 R 值（2026-12-23 收盘）</div><div class="val">0.3982</div><div class="note">2227.33 ÷ 5593.15，落在 0.35~0.60「保持原仓位」区</div></div>
+    <div class="kpi"><div class="lab">R 长周期实测区间 / 中位</div><div class="val">0.26–0.87</div><div class="note">中位数约 0.44，2010–2026 月度口径（公开复盘，需核实原文）</div></div>
+    <div class="kpi"><div class="lab">当前 5 年滚动分位</div><div class="val">≈28.1%</div><div class="note">中性偏低，未触发任何一方的极端信号（启四说，2026-12-23）</div></div>
+  </div>
+  <div class="src">来源：指数点位与涨跌幅为 westock-data 2026-12-23 收盘；历史区间与分位来自公开量化复盘（东方财富财富号，2026-12-23，非一手来源，需核实原文）。</div>
+
+  <h2>一、公式拆解：它在赌什么</h2>
+  <div class="card">
+    <p>R = 创业板指价格指数(399006) ÷ 中证红利价格指数(000922)</p>
+    <table>
+      <tr><th>R 区间</th><th>截图规则</th><th>经济含义</th></tr>
+      <tr><td>R ≤ 0.35</td><td><span class="tag ok">持有创业板</span></td><td>成长相对红利被压到低位 → 赌相对估值回归、成长反弹</td></tr>
+      <tr><td>0.35 &lt; R &lt; 0.60</td><td><span class="tag mid">保持原仓位</span></td><td>不判断，维持上一状态（路径依赖）</td></tr>
+      <tr><td>R ≥ 0.60</td><td><span class="tag bad">持有中证红利</span></td><td>成长相对过热 → 赌切向防御、高股息占优</td></tr>
+    </table>
+    <p>这是一条<b>相对强弱均值回归</b>规则，不是绝对估值规则。它只回答"谁相对谁更贵"，<b>不回答"整体贵不贵、什么时候反转"</b>。周末确认、下一交易日收盘执行，意味着用周五收盘比值决定周一收盘调仓，属于周频、约 1 日延迟。</p>
+  </div>
+
+  <h2>二、底层逻辑站得住吗？看跷跷板实证</h2>
+  <div class="card">
+    <div id="chartBar" class="chart"></div>
+    <div class="src">来源：westock-data 年度 K 线（399006 / 000922 收盘涨跌幅）；2026 为年初至 12-23 涨跌幅。红涨绿跌。</div>
+    <p style="margin-top:12px;">近 10 个年度里，绝大多数年份两者强弱明显错位：2020 创业板 +64.96% vs 红利 +3.49%，2022 创业板 -29.37% vs 红利 -5.45%，2025 创业板 +49.57% vs 红利 -1.39%，2026 至今创业板 -30.46% vs 红利 +1.62%。<b>风格跷跷板是真实存在的</b>，这是 R 策略唯一但很重要的支撑。</p>
+    <p>但同一张图也暴露了它的两个软肋：<b>2018 年两者同跌</b>（-28.65% / -19.24%）——R 只量相对，躲不掉系统性下跌；<b>2019–2021 创业板连涨三年</b>——R 会在半路就触发"转红利"，然后看着成长继续走强。</p>
+  </div>
+
+  <h2>三、R 的历史位置与阈值：0.35 / 0.60 到底松在哪</h2>
+  <div class="card">
+    <div id="chartLine" class="chart"></div>
+    <div class="src">来源：westock-data 年度 K 线收盘价计算（每年最后一个交易日 399006 ÷ 000922，2026 取 12-23）；点为年末口径，与盘中极值口径不同，不可混用。</div>
+    <p style="margin-top:12px;">年末收盘口径下，R ≥ 0.60 只在 2020(0.645)、2021(0.638) 出现，R ≤ 0.35 只在 2018(0.326) 出现（2012 年末约 0.28）；2025 年末 0.582、2026-12-23 0.398 都在中间带。</p>
+    <p>关键在于：截图把上沿从经典的 <b>0.70 下移到 0.60</b>，下沿从 <b>0.30 上移到 0.35</b>，等于把触发带整体收窄。直观后果——<b>信号来得更早、更频繁</b>：2020 年 R 从 0.405 冲到 0.645，途中越过 0.60 就会切去红利，而 2020 全年创业板涨了 64.96%，后面 2021 年 R 还一度摸到 0.745；反过来 0.35 比 0.30 更早抄底，也更容易抄在半山腰。</p>
+  </div>
+
+  <h2>四、公开复盘的极值案例（事后视角，样本极少）</h2>
+  <div class="card">
+    <table>
+      <tr><th>类型</th><th>日期</th><th>R（口径）</th><th>之后 2 年表现</th></tr>
+      <tr><td>抄底 1</td><td>2012-01-19</td><td>0.25（收盘）</td><td class="up">创业板 +120%，红利 -10%</td></tr>
+      <tr><td>抄底 2</td><td>2019-01 底</td><td>≈0.30</td><td class="up">创业板 +140%，红利 +20%</td></tr>
+      <tr><td>抄底 3</td><td>2024-08-27</td><td>0.30</td><td class="up">创业板不足 2 年 +170%，红利近乎不赚钱</td></tr>
+      <tr><td>逃顶 1</td><td>2015-06</td><td>≈0.68</td><td class="down">创业板两年腰斩</td></tr>
+      <tr><td>逃顶 2</td><td>2021-02</td><td>0.745</td><td class="down">创业板 -20%，红利 +10%，差约 30%</td></tr>
+      <tr><td>逃顶 3</td><td>2026-06 底</td><td>≈0.87（4380/4995）</td><td class="down">至 12-23 创业板 -45%，红利 +10%，差约 55%</td></tr>
+    </table>
+    <div class="src">来源：腾讯自选股《什么时候我会抄底创业板?》(2026-12-22)、东方财富财富号《创业板，距离跌透还有多远？》(2026-12-23)，均为非一手公开复盘，需核实原文；此后表现为文中口径，未经独立逐笔回测。</div>
+    <p style="margin-top:10px;">这张表看起来"神准"，但正是<b>最大的陷阱</b>：创业板指 2010 年 6 月才发布，16 年历史上真正的大级别抄底/逃顶机会各只有 3 次、间隔 5–6 年。<b>用 6 个事后挑出来的极值点去论证 0.35/0.60 的胜率，统计上完全不成立</b>——这叫样本内参数拟合（data snooping），不是可验证的策略优势。</p>
+  </div>
+
+  <h2>五、逐条推理：五个硬伤</h2>
+  <div class="card">
+    <h3>1. 阈值是固定点位，但 R 的中枢会漂移 <span class="tag bad">结构性缺陷</span></h3>
+    <p>两个指数都用<b>价格指数（不含分红）</b>。中证红利 TTM 股息率约 4.25%，创业板股息率极低，红利端因除权长期被压低，导致 R 相对全收益口径存在一个持续向上漂移的偏差（中证红利近 10 年全收益 +101.07% vs 价格 +38.83%，创业板全收益 +22.29% vs 价格 +13.10%，Wind，截至 2026-12-01）。结果：早年和晚年的"0.60"根本不是同一把尺，固定点位阈值天然需要不断重估。</p>
+
+    <h3>2. 信号只说"谁更贵"，不说"何时反转" <span class="tag bad">择时失效</span></h3>
+    <p>A 股风格周期可以长达 2–3 年，2019–2021 成长单边、2021–2023 红利单边，都出现过"高分位继续高、低分位继续低"。0.60 比 0.70 更早动手，等于主动放大了"下车太早 / 上车太早"的风险。公开复盘作者自己也承认：这个工具"只能回答现在偏贵的是哪边，不能回答什么时候反转"。</p>
+
+    <h3>3. "中间保持原仓位" = 路径依赖 + 全仓敞口 <span class="tag bad">风控缺失</span></h3>
+    <p>回测结果高度依赖起点（第一次触发前持有什么），换个起始日结论可能大变。且切换是 100% 二选一，没有比例调节、没有现金档、没有止损：一旦在错误风格上，要完整承受该指数的波动与回撤（创业板指 2010-05~2026-11 年化波动 31.18%、最大回撤 -69.23%，经济参考报/Wind）。</p>
+
+    <h3>4. 指数成分一直在换，历史区间不保证重现 <span class="tag bad">样本断裂</span></h3>
+    <p>创业板指 2015 年是互联网+、2020 年是新能源、2025 年是 AI；中证红利第一大权重行业已从钢铁转为银行（2026-10 银行占 61.55%）。"同一个比值"背后的资产内容每隔几年就换一批，用 0.26–0.87 的历史区间直接外推未来，有结构性断裂风险。</p>
+
+    <h3>5. 公开回测普遍不计成本、缺风险指标 <span class="tag bad">可执行性</span></h3>
+    <p>换手低是这类阈值策略的优点（几年一次），但全仓 ETF 仍有申赎/佣金/冲击与跟踪误差；券商正规报告明示"回测不考虑交易成本、超额收益较难维持"。而自媒体版本多只给"大幅超越""平均超额 78.3%"，不给完整净值、年化与最大回撤序列，无法核验。</p>
+  </div>
+
+  <h2>六、和更成熟的做法对照</h2>
+  <div class="card">
+    <table>
+      <tr><th>做法</th><th>信号构造</th><th>公开回测表现</th><th>口径与局限</th></tr>
+      <tr><td>截图版</td><td>固定 R ≤0.35 / ≥0.60，全仓二选一</td><td>未给出完整可核验收益/回撤</td><td>参数疑似拟合、路径依赖、无成本测试</td></tr>
+      <tr><td>经典阈值版</td><td>R &lt;0.30 转创业板，&gt;0.70 转红利</td><td>3 次抄底 / 3 次逃顶事后有效</td><td>阈值极难等到，卡点位易错过整段行情</td></tr>
+      <tr><td>滚动分位版</td><td>R 的 5 年滚动分位 ≤5% / ≥99%</td><td>2015-07~2026-12，4 次切换后平均超额 78.3%，2 段回撤更大</td><td>自适应中枢漂移；信号极稀少；自媒体回测</td></tr>
+      <tr><td>券商量化版</td><td>RS 的 40 日均线偏离度 ±1.5σ，仓位 80/20↔20/80</td><td>2010-09~2026-12-01 年化 13.6%（沪深300 2.3%），信息比 0.91、夏普 0.69、年度跑赢率 82%</td><td>浙商证券 2026-12-11；日频信号换手偏高，不计交易成本与跟踪误差</td></tr>
+      <tr><td>固定配比再平衡</td><td>80% 红利 + 20% 创业板，月度恢复权重</td><td>2010-05~2026-11 年化 9.00%、最大回撤 -46.54%（纯红利 -45.66% / 纯创业板 -69.23%）</td><td>经济参考报 2026-12-14/Wind；不猜拐点、体验更平稳</td></tr>
+    </table>
+    <div class="src">各来源样本期与口径不同，不可横向直接比较绝对收益；仅用于比较"信号构造方式"的差异。券商研报与媒体报道均为非一手回测结论，具体数字需核实原报告。</div>
+  </div>
+
+  <h2>七、如果真想用，怎么改</h2>
+  <div class="card">
+    <ul>
+      <li><b>固定点位 → 滚动分位</b>：用 R 的 5 年滚动分位（如 10%/90% 或更极端的 5%/99%），自动适应中枢漂移，比 0.35/0.60 稳健。</li>
+      <li><b>全仓二选一 → 仓位倾斜</b>：改成 20/80 ~ 80/20 的分档或连续倾斜（券商 40 日偏离度 ±1.5σ 就是这类），中间带按目标权重再平衡，消除路径依赖。</li>
+      <li><b>加确认条件，治"信号太早"</b>：叠加拥挤度、ETF 资金流、股息率 vs 国债收益率、估值分位；趋势确立后分批调，不一次梭。</li>
+      <li><b>补绝对估值与风控</b>：R 是相对尺，两端同贵时应整体降权益仓位；同时明确成本、工具（ETF 费率/跟踪误差）并做样本外 walk-forward 检验。</li>
+      <li><b>当前位置对照</b>：2026-12-23 R=0.398、5 年分位约 28%，<b>按该策略处于"无信号"区</b>；距 0.35 需创业板相对红利再跌约 12%，距 0.60 需涨约 51%。</li>
+    </ul>
+  </div>
+
+  <div class="disc">
+    <b>免责声明</b>：以上内容基于公开数据和量化分析，仅供参考，不构成投资建议。市场有风险，投资需谨慎。任何投资决策应结合个人风险承受能力、资金状况和投资目标独立判断，必要时咨询持牌专业机构。过往表现不预示未来收益。
+  </div>
+</div>
+
+<script>
+var years = ['2017','2018','2019','2020','2021','2022','2023','2024','2025','2026YTD'];
+var cyb = [-10.67, -28.65, 43.79, 64.96, 12.02, -29.37, -19.41, 13.23, 49.57, -30.46];
+var hl = [17.57, -19.24, 15.73, 3.49, 13.37, -5.45, 0.89, 12.31, -1.39, 1.62];
+function barColor(p) { return p.value >= 0 ? '#d64545' : '#2e9e6b'; }
+echarts.init(document.getElementById('chartBar')).setOption({
+  tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, valueFormatter: function(v){ return v + '%'; } },
+  legend: { data: ['创业板指 399006', '中证红利 000922'], bottom: 0 },
+  grid: { left: 50, right: 20, top: 36, bottom: 48 },
+  xAxis: { type: 'category', data: years },
+  yAxis: { type: 'value', name: '年度涨跌幅(%)', splitLine: { lineStyle: { color: '#eef0f5' } } },
+  series: [
+    { name: '创业板指 399006', type: 'bar', barGap: '10%', data: cyb.map(function(v){ return { value: v, itemStyle: { color: barColor({ value: v }) } }; }) },
+    { name: '中证红利 000922', type: 'bar', data: hl.map(function(v){ return { value: v, itemStyle: { color: barColor({ value: v }), opacity: 0.55 } }; }) }
+  ]
+});
+
+var rVals = [0.369, 0.326, 0.405, 0.645, 0.638, 0.476, 0.381, 0.384, 0.582, 0.398];
+function markLine(label, y, color) {
+  return { name: label, yAxis: y, lineStyle: { color: color, type: 'dashed', width: 1.5 }, label: { formatter: label, position: 'insideEndTop', color: color, fontSize: 11 } };
+}
+echarts.init(document.getElementById('chartLine')).setOption({
+  tooltip: { trigger: 'axis', valueFormatter: function(v){ return Number(v).toFixed(3); } },
+  grid: { left: 50, right: 24, top: 36, bottom: 42 },
+  xAxis: { type: 'category', data: years, boundaryGap: false },
+  yAxis: { type: 'value', name: 'R = 创业板 / 红利', min: 0.2, max: 0.9, interval: 0.1, splitLine: { lineStyle: { color: '#eef0f5' } } },
+  series: [{
+    name: 'R（年末收盘）', type: 'line', smooth: true, symbolSize: 8,
+    lineStyle: { color: '#2f6fd0', width: 3 }, itemStyle: { color: '#2f6fd0' },
+    areaStyle: { color: 'rgba(47,111,208,0.08)' }, data: rVals,
+    markLine: { symbol: 'none', data: [
+      markLine('0.35 截图下限', 0.35, '#0f9d8a'),
+      markLine('0.60 截图上限', 0.60, '#c8503c'),
+      markLine('0.70 经典上限', 0.70, '#9aa3b2')
+    ] }
+  }]
+});
+</script>
+</body>
+</html>

@@ -25,6 +25,10 @@ export const STORAGE_KEYS = {
   DCA_DAILY_RATES: 'dca_daily_rates',
   // [WHAT] 每个账户「当日收益曲线」分钟级采样序列（中性命名，不带 fund_/api_/market_/estimate_ 前缀，版本清理不会误删）
   INTRADAY_RETURN_SERIES: 'intraday_return_series',
+  /** [WHAT] R 策略（滚动分位版）信号缓存。中性命名，版本清理不会误删，避免升级后重拉 12 个 JSONP */
+  R_STRATEGY_SIGNAL: 'r_strategy_percentile_v1',
+  /** [WHAT] 策略曲线详情页用户自定义添加的基金曲线列表。中性命名，版本清理不会误删 */
+  STRATEGY_CURVE_FUNDS: 'strategy_curve_funds_v1',
   // [WHAT] 需要在版本更新时清除的缓存 key 前缀
   CACHE_PREFIXES: ['fund_', 'api_', 'market_', 'estimate_']
   // [WHAT] 星标K线快照前缀（MiniKLineChart 用，存 canvas 截图）。
@@ -68,7 +72,9 @@ export function checkVersionAndClearCache(): void {
       STORAGE_KEYS.PANORAMA_ACCOUNT_CASH,
       STORAGE_KEYS.INTRADAY_RETURN_SERIES,
       STORAGE_KEYS.DCA_PLANS,
-      STORAGE_KEYS.DCA_DAILY_RATES
+      STORAGE_KEYS.DCA_DAILY_RATES,
+      STORAGE_KEYS.R_STRATEGY_SIGNAL,
+      STORAGE_KEYS.STRATEGY_CURVE_FUNDS
     ]
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i)
@@ -814,15 +820,16 @@ export function savePanoramaAccountCash(cash: Record<string, number>): void {
 }
 
 // ========== 全景大屏第3/4列：内部模块高度比例 ==========
-// [WHAT] 第3列=量化观察+AI追踪（2 模块），第4列=量化观察+AI分析+交易记录（3 模块），
+// [WHAT] 第3列=策略分析+北美产业+AI追踪（3 模块，2026-12 新增策略分析），
+//        第4列=量化观察+AI分析+交易记录（3 模块），
 //        列内模块可上下拖拽调高度，需要持久化用户设置，避免每次重拖。
 export interface PanoramaModuleHeights {
-  col3: number[]  // 默认 [50, 50]
+  col3: number[]  // 默认 [48, 24, 28]
   col4: number[]  // 默认 [33, 22, 45]
 }
 
 const DEFAULT_MODULE_HEIGHTS: PanoramaModuleHeights = {
-  col3: [50, 50],
+  col3: [48, 24, 28],
   col4: [33, 22, 45]
 }
 
@@ -842,7 +849,15 @@ function normalizeModuleHeights(raw: unknown): PanoramaModuleHeights {
     if (sum <= 0) return [...def]
     return nums.map(n => +(n * 100 / sum).toFixed(2))
   }
-  out.col3 = fix(obj.col3, DEFAULT_MODULE_HEIGHTS.col3)
+  // [MIGRATION] 旧版 col3 只有 2 段（北美产业 + AI追踪），新增「策略分析」置顶后升 3 段：
+  //            策略分析占 48%，其余 52% 按用户原两块比例分配，保留自定义拖拽结果
+  if (Array.isArray(obj.col3) && obj.col3.length === 2) {
+    const old = obj.col3.map(n => (typeof n === 'number' && isFinite(n) ? n : 50))
+    const sum = old[0] + old[1] || 100
+    out.col3 = [48, +(old[0] / sum * 52).toFixed(2), +(old[1] / sum * 52).toFixed(2)]
+  } else {
+    out.col3 = fix(obj.col3, DEFAULT_MODULE_HEIGHTS.col3)
+  }
   out.col4 = fix(obj.col4, DEFAULT_MODULE_HEIGHTS.col4)
   return out
 }
