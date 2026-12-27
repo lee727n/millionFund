@@ -8,6 +8,7 @@
         "build": "vue-tsc -b && vite build",
         "preview": "vite preview",
         "update-funds": "node scripts/fetch-fund-list.mjs",
+        "update-holidays": "node scripts/update-holidays.mjs",
         "cap:init": "npx cap init",
         "cap:add:android": "npx cap add android",
         "cap:sync": "npm run build && npx cap sync",

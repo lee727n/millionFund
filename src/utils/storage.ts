@@ -820,17 +820,17 @@ export function savePanoramaAccountCash(cash: Record<string, number>): void {
 }
 
 // ========== 全景大屏第3/4列：内部模块高度比例 ==========
-// [WHAT] 第3列=策略分析+北美产业+AI追踪（3 模块，2026-12 新增策略分析），
-//        第4列=量化观察+AI分析+交易记录（3 模块），
+// [WHAT] 第3列=策略分析+北美产业+量化观察（3 模块），
+//        第4列=AI追踪+交易记录（2 模块，AI交易分析暂隐藏），
 //        列内模块可上下拖拽调高度，需要持久化用户设置，避免每次重拖。
 export interface PanoramaModuleHeights {
   col3: number[]  // 默认 [48, 24, 28]
-  col4: number[]  // 默认 [33, 22, 45]
+  col4: number[]  // 默认 [44, 56]
 }
 
 const DEFAULT_MODULE_HEIGHTS: PanoramaModuleHeights = {
   col3: [48, 24, 28],
-  col4: [33, 22, 45]
+  col4: [44, 56]
 }
 
 /** [WHAT] 模块高度归一化：非法/长度不符回退默认，并保证每列比例之和 ≈ 100% */
@@ -858,7 +858,16 @@ function normalizeModuleHeights(raw: unknown): PanoramaModuleHeights {
   } else {
     out.col3 = fix(obj.col3, DEFAULT_MODULE_HEIGHTS.col3)
   }
-  out.col4 = fix(obj.col4, DEFAULT_MODULE_HEIGHTS.col4)
+  // [MIGRATION] 旧版 col4 有 3 段（量化观察 + AI交易分析 + 交易记录），
+  //            AI交易分析隐藏后缩为 2 段（AI追踪 + 交易记录）：
+  //            把被移除的中间段高度平分给两侧，保留用户拖拽习惯
+  if (Array.isArray(obj.col4) && obj.col4.length === 3) {
+    const old = obj.col4.map(n => (typeof n === 'number' && isFinite(n) ? n : 0))
+    const sum = old.reduce((a, b) => a + b, 0) || 100
+    out.col4 = [+((old[0] + old[1] / 2) / sum * 100).toFixed(2), +((old[2] + old[1] / 2) / sum * 100).toFixed(2)]
+  } else {
+    out.col4 = fix(obj.col4, DEFAULT_MODULE_HEIGHTS.col4)
+  }
   return out
 }
 

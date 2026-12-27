@@ -7,7 +7,9 @@ import { fetchRStrategySignal, type RStrategySignal } from '@/api/rStrategy'
 
 const props = withDefaults(defineProps<{
   refreshTick?: number
-}>(), { refreshTick: 0 })
+  /** [WHAT] 手动强制刷新信号：自增时绕过同日缓存，重拉实时指数（解决收盘后 ↻ 不更新） */
+  forceRefreshTick?: number
+}>(), { refreshTick: 0, forceRefreshTick: 0 })
 
 const signal = ref<RStrategySignal | null>(null)
 const loading = ref(false)
@@ -23,6 +25,7 @@ async function load(force = false) {
 
 onMounted(() => load(false))
 watch(() => props.refreshTick, () => load(false))
+watch(() => props.forceRefreshTick, () => load(true))
 
 const pctText = computed(() => signal.value ? `${(signal.value.percentile * 100).toFixed(1)}%` : '--')
 const rText = computed(() => signal.value ? signal.value.r.toFixed(4) : '--')

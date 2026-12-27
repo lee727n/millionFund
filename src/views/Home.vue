@@ -942,7 +942,7 @@ let tradingSessionInterval: number | undefined
 watch(autoRefreshEnabled, (newValue) => {
   if (newValue) {
     // 启动自动刷新，每1分钟执行一次
-    autoRefreshInterval = window.setInterval(refreshData, 60000)
+    autoRefreshInterval = window.setInterval(() => refreshData(false), 60000)
     showToast('自动刷新已开启')
   } else {
     // 关闭自动刷新
@@ -993,8 +993,9 @@ const tradingStatus = computed(() => {
 const globalIndices = ref<GlobalIndex[]>([])
 const showGlobalIndices = ref(false)
 
-// [WHAT] 策略分析面板刷新信号：首页 60s 自动刷新/手动刷新时自增，面板内部交易时段重拉实时指数
+// [WHAT] 策略分析面板刷新信号：自动刷新自增走缓存；手动刷新自增 forceRefreshTick 强制重拉收盘定稿
 const strategyRefreshTick = ref(0)
+const strategyForceRefreshTick = ref(0)
 
 // [WHAT] 北美产业板块（移动端首页展示，数据复用 usSector）
 const usSectorOverview = ref<UsSectorOverview | null>(null)
@@ -1520,7 +1521,7 @@ onActivated(() => {
   //       这里主动重新读取各账户现金余额，确保占比进度条用的是恢复后的最新值
   refreshMobileAccountCash()
   if (autoRefreshEnabled.value) {
-    autoRefreshInterval = window.setInterval(refreshData, 60000)
+    autoRefreshInterval = window.setInterval(() => refreshData(false), 60000)
   }
 })
 
@@ -1547,8 +1548,8 @@ function updateTradingSession() {
   currentTime.value = new Date()
 }
 
-// [WHAT] 刷新数据
-async function refreshData() {
+// [WHAT] 刷新数据（force=true 为手动刷新：策略面板绕过同日缓存重拉实时指数）
+async function refreshData(force = false) {
   try {
     // 刷新全球主要指数
     await Promise.all([
@@ -1560,8 +1561,9 @@ async function refreshData() {
     // 刷新持仓趋势中的基金数据
     await holdingStore.refreshEstimates()
 
-    // [WHAT] 策略分析模块跟着首页刷新（交易时段重拉实时指数，非交易时段复用同日缓存）
-    strategyRefreshTick.value++
+    // [WHAT] 策略分析模块跟着首页刷新：手动强制重拉，自动刷新复用已收盘定稿的同日缓存
+    if (force) strategyForceRefreshTick.value++
+    else strategyRefreshTick.value++
 
     // [WHAT] 手机端也执行「今天到期」的定投（云端协调，与电脑端共用同一份去重台账，不会重复扣款）
     // [WHY] 用户要求：在外面只用手机扣费；回来电脑端从云端恢复即可完全恢复数据。
@@ -1762,7 +1764,7 @@ function handleNameClick(code: string, name: string) {
               <span>{{ autoRefreshEnabled ? '自动刷新开' : '自动刷新关' }}</span>
             </div>
             <van-switch v-model="autoRefreshEnabled" size="20" />
-            <van-icon name="replay" size="22" @click="refreshData" />
+            <van-icon name="replay" size="22" @click="() => refreshData(true)" />
             <van-icon name="setting-o" size="22" @click="router.push('/alerts')" />
           </div>
           <!-- 移动端：只显示自动刷新开关和刷新按钮 -->
@@ -1778,7 +1780,7 @@ function handleNameClick(code: string, name: string) {
                 <polyline points="21 3 21 9 15 9" />
               </svg>
             </button>
-            <van-icon name="replay" size="22" @click="refreshData" />
+            <van-icon name="replay" size="22" @click="() => refreshData(true)" />
           </div>
         </div>
       </div>
@@ -2103,7 +2105,7 @@ function handleNameClick(code: string, name: string) {
       </div>
       <!-- 📊 R移动分位策略（移动端首页，复用全景策略分析面板，位于北美产业上方） -->
       <div class="strategy-home-wrap mobile-only">
-        <StrategyAnalysisPanel :refresh-tick="strategyRefreshTick" />
+        <StrategyAnalysisPanel :refresh-tick="strategyRefreshTick" :force-refresh-tick="strategyForceRefreshTick" />
       </div>
             <!-- 北美产业（移动端首页，框架同全球主要指数，内部样式参考全景大屏北美产业） -->
       <div class="us-sector-overview mobile-only" v-if="usSectorOverview && usSectorOverview.sectors.length > 0">

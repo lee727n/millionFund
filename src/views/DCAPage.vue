@@ -103,7 +103,8 @@
         <button class="dca-btn primary dca-save" @click="submit">保存计划</button>
         <p class="dca-note">
           定投仅在网页打开且触发刷新时执行；过去的交易日不补买。<br />
-          无后端，关掉页面即停止采集与买入。
+          无后端，关掉页面即停止采集与买入。<br />
+          QDII 基金跟随美股日历：美股休市日（如圣诞节/感恩节）跳过、不补买。
         </p>
       </aside>
 
@@ -152,6 +153,7 @@
                 <span class="dca-p-inv">累计{{ fmtMoney(plan.totalInvested) }}</span>
                 <span v-if="plan.lastSkipReason === 'insufficient_cash'" class="dca-warn" title="余额不足跳过">⚠</span>
                 <span v-else-if="plan.lastSkipReason === 'no_value'" class="dca-warn" title="无估值跳过">⚠</span>
+                <span v-else-if="plan.lastSkipReason === 'market_closed'" class="dca-warn" title="基金市场当日休市（如 QDII 遇美股休市）跳过">⚠</span>
                 <label class="dca-switch">
                   <input
                     type="checkbox"
@@ -186,6 +188,7 @@ import {
   executeDueDCAsCloud,
   pushPlansToCloud,
   isScheduledDay,
+  planMarket,
   getDcaTodaySync, isDcaCloudDoneToday,
   nextScheduledDate,
   freqLabel,
@@ -248,8 +251,9 @@ const dcaTodayStat = computed(() => {
   void dcaRefreshKey.value
   const plans = allPlans.value
   const executed = plans.filter(p => p.lastExecutedDate === todayCal).length
+  // [FIX] 挂起口径与执行层一致：QDII 基金遇美股休市日不算「今天待执行」（否则会一直挂着 pending）
   const pending = plans.filter(
-    p => p.active && p.startDate <= todayCal && isScheduledDay(p, todayCal) && p.lastExecutedDate !== todayCal
+    p => p.active && p.startDate <= todayCal && isScheduledDay(p, todayCal, planMarket(p)) && p.lastExecutedDate !== todayCal
   ).length
   const sync = getDcaTodaySync(todayCal)
   return { executed, pending, recovered: sync.recovered, cloud: sync.cloud, synced: isDcaCloudDoneToday(todayCal) }
@@ -276,7 +280,8 @@ const form = ref({
 const formFunds = computed(() => fundsBySource.value[form.value.source] || [])
 
 function nextDate(plan: DCAPlan): string {
-  return nextScheduledDate(plan, todayCal) || '—'
+  // [FIX] 「下次定投日」按该基金自己的市场日历算：QDII 会跳过美股休市日（如 12-25 圣诞节）
+  return nextScheduledDate(plan, todayCal, planMarket(plan)) || '—'
 }
 function resetForm() {
   form.value.code = ''

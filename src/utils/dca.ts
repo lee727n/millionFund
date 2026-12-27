@@ -12,8 +12,9 @@
 //               且仅在「今天」这一交易日执行一次（按 lastExecutedDate 防重），过去的交易日不补买
 //               （没有历史每日净值数据，用今日净值回补过去日期在经济学上是错的，故诚实跳过）。
 
-import { STORAGE_KEYS, getPanoramaAccountCash, savePanoramaAccountCash, getDCADailyRates, getTrades } from '@/utils/storage'
+import { STORAGE_KEYS, getPanoramaAccountCash, savePanoramaAccountCash, getDCADailyRates, getTrades, getHoldings } from '@/utils/storage'
 import { isWorkday } from '@/utils/navDate'
+import type { Market } from '@/utils/holiday'
 import { useHoldingStore } from '@/stores/holding'
 import { createTrade } from '@/composables/useFundTrade'
 import { hasGitHubToken } from '@/api/gist'
@@ -138,15 +139,17 @@ function dateAddDays(d: Date, n: number): Date {
 }
 
 /**
- * 该日期是否是计划的「应执行日」。
- * [WHAT] 必须是交易日（isWorkday）；再按频率匹配：
+ * 该日期是否是计划对「某个市场」的应执行日。
+ * [WHAT] 先按市场判断是否交易日（工作日且非节假日），再按频率匹配：
  *   - daily：任意交易日
  *   - weekly：该星期几（weekday 1-5）
  *   - monthly：该月号（monthday，越界取当月最后一天）
- * 非交易日（周末/节假日）一律不执行、也不补买。
+ * [MARKET] 'CN' = 中国法定节假日（A 股基金）；'US' = 美股 NYSE 休市日（QDII 基金）。
+ *          调用方按基金是否 QDII 传入；不传默认 'CN'，与旧行为兼容。
+ * [NOTE] 非交易日（周末/节假日/美股休市）一律不执行、也不补买。
  */
-export function isScheduledDay(plan: DCAPlan, dateStr: string): boolean {
-  if (!isWorkday(dateStr)) return false
+export function isScheduledDay(plan: DCAPlan, dateStr: string, market: Market = 'CN'): boolean {
+  if (!isWorkday(dateStr, market)) return false
   const d = new Date(dateStr + 'T00:00:00')
   if (plan.frequency === 'daily') return true
   if (plan.frequency === 'weekly') {
@@ -162,11 +165,11 @@ export function isScheduledDay(plan: DCAPlan, dateStr: string): boolean {
 }
 
 /** 从 fromStr 起（含）找下一个计划交易日；找不到返回 null（理论上不会，daily 总能找到） */
-export function nextScheduledDate(plan: DCAPlan, fromStr: string): string | null {
+export function nextScheduledDate(plan: DCAPlan, fromStr: string, market: Market = 'CN'): string | null {
   let d = new Date(fromStr + 'T00:00:00')
   for (let i = 0; i < 400; i++) {
     const ds = fmtDate(d)
-    if (ds >= fromStr && isScheduledDay(plan, ds)) return ds
+    if (ds >= fromStr && isScheduledDay(plan, ds, market)) return ds
     d = dateAddDays(d, 1)
   }
   return null
@@ -201,29 +204,54 @@ export interface DCAExecutedItem {
 }
 export interface DCASkippedItem {
   plan: DCAPlan
-  reason: 'no_value' | 'insufficient_cash'
+  /** no_value=无估值；insufficient_cash=现金不足；market_closed=该基金市场当日休市（如 QDII 遇美股休市） */
+  reason: 'no_value' | 'insufficient_cash' | 'market_closed'
 }
 export interface DCAExecutionResult {
   executed: DCAExecutedItem[]
   skipped: DCASkippedItem[]
 }
 
+/**
+ * [WHAT] 单只基金应使用的市场日历：QDII 基金跟踪境外市场 → 'US'（美股 NYSE 休市日跳过）；
+ *        其余 A 股基金 → 'CN'（中国法定节假日）。
+ * [WHY] 基金是否 QDII 由持仓上的 isQDII 手动开关决定（与估值/净值口径一致），
+ *       这里按 plan.code 查持仓；查不到持仓时按 'CN' 兜底（不带 QDII 风险）。
+ */
+export function planMarket(plan: DCAPlan): Market {
+  const h = getHoldings().find(x => x.code === plan.code)
+  return h?.isQDII === true ? 'US' : 'CN'
+}
+
 type PlanLocalOutcome =
   | { kind: 'executed'; item: DCAExecutedItem }
-  | { kind: 'skipped'; reason: 'no_value' | 'insufficient_cash' }
+  | { kind: 'skipped'; reason: 'no_value' | 'insufficient_cash' | 'market_closed' }
   | { kind: 'noop' }
 
 /**
  * [WHAT] 在本地执行「单个」到期定投计划：以当前净值/估值买入一笔 auto_invest 交易、扣减账户现金、累加持仓份额。
  * [WHY] 抽出单计划执行体，供「纯本地」executeDueDCAs 与「云端协调」executeDueDCAsCloud 复用同一套扣款口径。
  * [GUARD] 1) 已执行过（lastExecutedDate===today）跳过；2) 确定性交易 id 已存在则幂等跳过（防重复扣款，跨设备合并时尤其关键）；
- *         3) 无估值 / 现金不足 则跳过并记录原因（不扣款、不标记已执行）。
+ *         3) 无估值 / 现金不足 则跳过并记录原因（不扣款、不标记已执行）；
+ *         4) QDII 基金遇到美股休市日（如圣诞节/感恩节）→ 跳过（market_closed），不拿上一交易日净值硬买。
  */
 function executePlanLocal(plan: DCAPlan, todayStr: string): PlanLocalOutcome {
   if (!plan.active) return { kind: 'noop' }
   if (plan.startDate > todayStr) return { kind: 'noop' }
   if (plan.lastExecutedDate === todayStr) return { kind: 'noop' }
-  if (!isScheduledDay(plan, todayStr)) return { kind: 'noop' }
+  // [WHAT] 按基金自身市场判断是否交易日：QDII 走美股日历，遇到美股休市日不执行
+  // [WHY] 美股休市（圣诞节等）当天，QDII 没有新净值；用上一交易日的 nav 记一笔今天日期的定投是错的
+  const market = planMarket(plan)
+  if (!isScheduledDay(plan, todayStr, market)) {
+    // 区分两种「不是交易日」：
+    //   - 本来就不该轮到（周末/中国节假日，或非频率匹配日）→ noop，不提示；
+    //   - 中国口径下是应执行日，但该基金市场休市（如 QDII 遇美股圣诞节）→ 记为 skipped(market_closed)，
+    //     让 UI 显示「美股休市跳过」，用户能知道为什么这天没扣。
+    if (market === 'US' && isScheduledDay(plan, todayStr, 'CN')) {
+      return { kind: 'skipped', reason: 'market_closed' }
+    }
+    return { kind: 'noop' }
+  }
 
   const store = useHoldingStore()
   const holding = store.holdings.find(h => h.code === plan.code)
@@ -590,8 +618,9 @@ async function executeDueDCAsCloudCore(todayStr: string): Promise<DCACloudExecut
 
   reconcilePlans(cloud.plans)
   const plans = getPlans()
+  // [WHAT] 到期计划：按每只基金自身的市场日历判断（QDII 走美股日历，美股休市日不算到期）
   const duePlans = plans.filter(p =>
-    p.active && p.startDate <= todayStr && isScheduledDay(p, todayStr) &&
+    p.active && p.startDate <= todayStr && isScheduledDay(p, todayStr, planMarket(p)) &&
     p.lastExecutedDate !== todayStr &&
     !getTrades().some(t => t.id === dcaTradeId(p.id, todayStr))
   )

@@ -20,6 +20,7 @@ import {
   executeDueDCAsCloud,
   pushPlansToCloud,
   isScheduledDay,
+  planMarket,
   getDcaTodaySync, isDcaCloudDoneToday,
   nextScheduledDate,
   freqLabel,
@@ -80,7 +81,7 @@ const dcaTodayStat = computed(() => {
   const plans = allPlans.value
   const executed = plans.filter(p => p.lastExecutedDate === todayCal).length
   const pending = plans.filter(
-    p => p.active && p.startDate <= todayCal && isScheduledDay(p, todayCal) && p.lastExecutedDate !== todayCal
+    p => p.active && p.startDate <= todayCal && isScheduledDay(p, todayCal, planMarket(p)) && p.lastExecutedDate !== todayCal
   ).length
   const sync = getDcaTodaySync(todayCal)
   return { executed, pending, recovered: sync.recovered, cloud: sync.cloud, synced: isDcaCloudDoneToday(todayCal) }
@@ -208,7 +209,8 @@ function remove(id: string) {
 }
 
 function nextDate(plan: DCAPlan): string {
-  return nextScheduledDate(plan, todayCal) || '—'
+  // [FIX] 「下次定投日」按该基金自己的市场日历算：QDII 会跳过美股休市日（如 12-25 圣诞节）
+  return nextScheduledDate(plan, todayCal, planMarket(plan)) || '—'
 }
 function fmtMoney(n: number): string {
   if (n === null || n === undefined || isNaN(n)) return '¥0.00'
@@ -357,6 +359,7 @@ onUnmounted(() => {
               <span class="mp-inv">累计 {{ fmtMoney(plan.totalInvested) }}</span>
               <span v-if="plan.lastSkipReason === 'insufficient_cash'" class="mp-warn">⚠ 余额不足跳过</span>
               <span v-else-if="plan.lastSkipReason === 'no_value'" class="mp-warn">⚠ 无估值跳过</span>
+              <span v-else-if="plan.lastSkipReason === 'market_closed'" class="mp-warn">⚠ 市场休市跳过</span>
             </div>
           </div>
         </div>

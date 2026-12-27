@@ -39,10 +39,15 @@ export interface RStrategySignal {
 
 interface CachedPayload {
   signal: RStrategySignal
-  fetchedDay: string     // 拉取当天（自然日），同日不重复请求
+  fetchedDay: string     // 拉取当天（自然日 YYYY-MM-DD）
+  fetchedAt: number      // 拉取时刻（ms），用于判断是否已收盘定稿
+  /** [WHAT] 该缓存是否为「收盘后的定稿行情」：盘中缓存绝不复用，避免 15:00 后仍显示 14:5x 的点位 */
+  finalClose: boolean
 }
 
 const WIN = 1250  // 5 年 ≈ 1250 个交易日
+/** 收盘后行情定稿时刻（15:05，留 5 分钟缓冲避开集合竞价数据落地延迟） */
+const CLOSE_SETTLE_MINUTE = 15 * 60 + 5
 const NAME_MAP = { cash: '空仓', cyb: '创业板 110026', hl: '红利 008163' } as const
 
 /** 解析种子序列为 [YYYYMMDD, R][] */
@@ -141,6 +146,57 @@ function fmtDate(yyyymmdd: string): string {
   return `${yyyymmdd.slice(0, 4)}-${yyyymmdd.slice(4, 6)}-${yyyymmdd.slice(6, 8)}`
 }
 
+// ========== 每日一次「种子补尾」：只补齐种子末日之后漏掉的交易日，绝不拉 5 年历史 ==========
+
+/** 仅取最近 60 根日 K（约 3 个月，几 KB），足以覆盖种子末日到今天的缺口 */
+const TAIL_KLINE_COUNT = 60
+const TAIL_RETRY_MS = 5 * 60 * 1000
+/** 本会话已成功补尾的自然日；失败不标记，按冷却时间重试 */
+let tailBackfillDay = ''
+let tailLastAttemptAt = 0
+
+/** 拉取单只指数最近 N 根日 K 收盘价：腾讯日 K 格式 [YYYY-MM-DD, open, close, high, low, volume] */
+async function fetchIndexDailyCloses(sym: string): Promise<Map<string, number> | null> {
+  try {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 6000)
+    try {
+      const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sym},day,,,${TAIL_KLINE_COUNT},qfq`
+      const resp = await fetch(url, { signal: ctrl.signal })
+      if (!resp.ok) return null
+      const json = await resp.json()
+      const node = json?.data?.[sym]
+      const bars = node?.day || node?.qfqday
+      if (!Array.isArray(bars) || bars.length < 2) return null
+      const out = new Map<string, number>()
+      for (const bar of bars) {
+        const d = String(bar[0] || '').replace(/-/g, '')
+        const close = parseFloat(bar[2])
+        if (/^\d{8}$/.test(d) && isFinite(close) && close > 0) out.set(d, close)
+      }
+      return out.size >= 2 ? out : null
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch { return null }
+}
+
+/** 对齐两个指数的日 K，只返回种子末日之后、今天及之前的 [YYYYMMDD, R] */
+async function fetchMissingTailR(seedLastDate: string, today: string): Promise<[string, number][]> {
+  const [cyb, hl] = await Promise.all([
+    fetchIndexDailyCloses('sz399006'),
+    fetchIndexDailyCloses('sh000922')
+  ])
+  if (!cyb || !hl) return []
+  const out: [string, number][] = []
+  for (const [day, c] of cyb) {
+    if (day <= seedLastDate || day > today) continue
+    const h = hl.get(day)
+    if (h && h > 0) out.push([day, c / h])
+  }
+  return out.sort((a, b) => a[0].localeCompare(b[0]))
+}
+
 /** [WHAT] 用项目已有的 qt.gtimg.cn 实时行情脚本注入，拿创业板指 + 中证红利最新点位 */
 function fetchLatestIndexQuotes(): Promise<{ cyb: number; hl: number; day: string } | null> {
   return new Promise((resolve) => {
@@ -183,21 +239,37 @@ function fetchLatestIndexQuotes(): Promise<{ cyb: number; hl: number; day: strin
   })
 }
 
+function todayCompact(): string {
+  const d = new Date()
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** [WHAT] 判断拉到的行情是否为收盘定稿：非交易时段 + (行情日期早于今天 或 已过 15:05) */
+function isSettledQuote(dayCompact: string): boolean {
+  if (isTradingTime()) return false
+  const now = new Date()
+  if (dayCompact < todayCompact()) return true
+  return now.getHours() * 60 + now.getMinutes() >= CLOSE_SETTLE_MINUTE
+}
+
 function readCache(): CachedPayload | null {
   try {
     const raw = localStorage.getItem(CACHE_KEY)
     if (!raw) return null
     const obj = JSON.parse(raw)
-    // windowSize 变更（1251→1250）时旧缓存作废
-    if (obj?.signal?.date && isFinite(obj.signal.r) && obj.signal.windowSize === WIN) return obj as CachedPayload
+    // windowSize 变更（1251→1250）时旧缓存作废；旧格式没有 finalClose 标记一律不可复用
+    if (obj?.signal?.date && isFinite(obj.signal.r) && obj.signal.windowSize === WIN && typeof obj.finalClose === 'boolean') {
+      return obj as CachedPayload
+    }
   } catch { /* ignore */ }
   return null
 }
 
-function writeCache(signal: RStrategySignal) {
+function writeCache(signal: RStrategySignal, finalClose: boolean) {
   try {
-    const fetchedDay = new Date().toLocaleDateString('sv-SE')  // YYYY-MM-DD 本地时区
-    localStorage.setItem(CACHE_KEY, JSON.stringify({ signal, fetchedDay } satisfies CachedPayload))
+    const now = new Date()
+    const fetchedDay = now.toLocaleDateString('sv-SE')  // YYYY-MM-DD 本地时区
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ signal, fetchedDay, fetchedAt: now.getTime(), finalClose } satisfies CachedPayload))
   } catch { /* ignore */ }
 }
 
@@ -210,41 +282,71 @@ export async function fetchRStrategySeries(): Promise<{
   cybClose: number
   hlClose: number
   live: boolean   // 实时行情是否成功（false 表示仅用内置种子末值兜底）
+  finalClose: boolean  // 行情是否已收盘定稿（用于缓存复用判定）
 }> {
   const seed = parseSeed()
   const quote = await fetchLatestIndexQuotes()
   let series = seed
+  const today = todayCompact()
+  const seedLast = seed[seed.length - 1]
 
-  if (quote) {
-    const last = seed[seed.length - 1]
-    const r = quote.cyb / quote.hl
-    if (quote.day > last[0]) {
-      series = [...seed, [quote.day, r]]          // 新交易日：追加
-    } else if (quote.day === last[0]) {
-      series = [...seed.slice(0, -1), [quote.day, r]]  // 同日：用最新点位刷新末值
+  // [WHAT] 每日一次补尾：种子末日早于今天时，补齐中间漏掉的交易日 R（2 个轻量日 K 请求，仅此一次）
+  // [WHY] 种子是静态 .ts，运行时只追加当天实时点位；若某天没打开过 App，中间交易日会永久缺失。
+  //       这里只拉最近 60 根日 K 按日期对齐补缺口，不拉 5 年历史、不写 localStorage，失败静默回退。
+  if (seedLast && seedLast[0] < today && tailBackfillDay !== today && Date.now() - tailLastAttemptAt >= TAIL_RETRY_MS) {
+    tailLastAttemptAt = Date.now()
+    const tail = await fetchMissingTailR(seedLast[0], today)
+    if (tail.length) {
+      const byDate = new Map<string, number>()
+      for (const [d, r] of seed) byDate.set(d, r)
+      for (const [d, r] of tail) byDate.set(d, r)
+      series = [...byDate.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+      tailBackfillDay = today
     }
   }
-  return { series, cybClose: quote?.cyb ?? 2227.33, hlClose: quote?.hl ?? 5593.15, live: !!quote }
+
+  if (quote) {
+    const last = series[series.length - 1]
+    const r = quote.cyb / quote.hl
+    if (quote.day > last[0]) {
+      series = [...series, [quote.day, r]]          // 新交易日：追加
+    } else if (quote.day === last[0]) {
+      series = [...series.slice(0, -1), [quote.day, r]]  // 同日：用最新点位刷新末值
+    }
+  }
+  return {
+    series,
+    cybClose: quote?.cyb ?? 2227.33,
+    hlClose: quote?.hl ?? 5593.15,
+    live: !!quote,
+    finalClose: quote ? isSettledQuote(quote.day) : false,
+  }
 }
 
 /**
  * 获取 R 策略（滚动分位版）当前信号
  * [WHY] 基于内置历史 R 种子 + 实时点位增量追加；
- *       [刷新策略] 交易时段每次 60s 刷新都重拉实时指数（盘中 R 与分位实时变化）；
- *       非交易时段同日复用缓存避免无谓请求；实时行情失败时降级到缓存，再兜底种子最新信号，保证面板不空白。
+ *       [刷新策略] 交易时段每次刷新都重拉实时指数；收盘后首次刷新必须重拉取当日定稿收盘价，
+ *       只有「已收盘定稿」的同日缓存才复用，避免 15:00 后仍停在 14:5x 的盘中快照；
+ *       手动强制刷新（forceRefresh=true）总是重拉；实时行情失败时降级到缓存，再兜底种子信号。
  */
 export async function fetchRStrategySignal(forceRefresh = false): Promise<RStrategySignal | null> {
   const cached = readCache()
   const today = new Date().toLocaleDateString('sv-SE')
-  // 非交易时段同日缓存直接复用；交易时段（或强制刷新）总是重拉实时行情
-  if (!forceRefresh && !isTradingTime() && cached && cached.fetchedDay === today) return cached.signal
+  // 仅「非交易时段 + 已收盘定稿 + 同日拉取」的缓存可复用；盘中缓存绝不复用
+  if (!forceRefresh && !isTradingTime() && cached && cached.finalClose && cached.fetchedDay === today) {
+    return cached.signal
+  }
 
-  const { series, cybClose, hlClose, live } = await fetchRStrategySeries()
+  const { series, cybClose, hlClose, live, finalClose } = await fetchRStrategySeries()
   const signal = computeSignal(series, cybClose, hlClose)
   if (signal) {
     // 实时行情失败时不要用它覆盖已有更可信的当日缓存（避免盘中 R 被种子末值回退）
     if (live || !cached) {
-      if (!cached || cached.signal.date !== signal.date || Math.abs(cached.signal.r - signal.r) > 1e-6) writeCache(signal)
+      // 点位未变但 finalClose 从 false→true 时也要写回，否则收盘后每次刷新都会重拉
+      if (!cached || cached.signal.date !== signal.date || Math.abs(cached.signal.r - signal.r) > 1e-6 || cached.finalClose !== finalClose) {
+        writeCache(signal, finalClose)
+      }
     }
     return live ? signal : (cached?.signal ?? signal)
   }

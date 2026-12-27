@@ -23,7 +23,7 @@ import { showConfirmDialog, showToast, showLoadingToast, closeToast } from 'vant
 import { formatMoney, formatPercent, getChangeStatus } from '@/utils/format'
 import { saveHoldings, saveSourceFilter, getSourceFilter, getTrades, saveTrades, getTTrades, saveTTrades } from '@/utils/storage'
 import { isWeb, isMobile } from '@/utils/platform'
-import { getDCAPlans, isScheduledDay, getDcaTodaySync, isDcaCloudDoneToday } from '@/utils/dca'
+import { getDCAPlans, isScheduledDay, planMarket, getDcaTodaySync, isDcaCloudDoneToday } from '@/utils/dca'
 import { getCalendarDateStr } from '@/utils/navDate'
 import type { FundInfo } from '@/types/fund'
 import ScreenshotImport from '@/components/ScreenshotImport.vue'
@@ -149,7 +149,7 @@ const dcaTodayStat = computed(() => {
   const plans = getDCAPlans()
   const executed = plans.filter(p => p.lastExecutedDate === today).length
   const pending = plans.filter(
-    p => p.active && p.startDate <= today && isScheduledDay(p, today) && p.lastExecutedDate !== today
+    p => p.active && p.startDate <= today && isScheduledDay(p, today, planMarket(p)) && p.lastExecutedDate !== today
   ).length
   const sync = getDcaTodaySync(today)
   return { executed, pending, recovered: sync.recovered, cloud: sync.cloud, synced: isDcaCloudDoneToday(today) }

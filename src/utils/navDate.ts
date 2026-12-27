@@ -2,14 +2,15 @@
 // [WHAT] 「这一期净值是不是当前该拿到的那一期」全项目只应有这一个实现
 // [DEPS] 依赖 holiday 的节假日表
 
-import { getPrevWorkdaySync, isHolidaySync } from './holiday'
+import { getPrevWorkdaySync, isMarketWorkday } from './holiday'
+import type { Market } from './holiday'
 
-/** 该日期是否是交易日（非周末且非节假日）。用于「当前所处交易日」判定。 */
-export function isWorkday(dateStr: string): boolean {
-  const d = new Date(dateStr + 'T00:00:00')
-  const day = d.getDay()
-  if (day === 0 || day === 6) return false
-  return !isHolidaySync(dateStr)
+/**
+ * 该日期是否是交易日（非周末且非节假日）。用于「当前所处交易日」判定。
+ * [WHY] 默认按中国 A 股日历；QDII 跟踪境外市场，可按 'US'（美股 NYSE）口径判断。
+ */
+export function isWorkday(dateStr: string, market: Market = 'CN'): boolean {
+  return isMarketWorkday(dateStr, market)
 }
 
 /**

@@ -1,71 +1,50 @@
 # 项目长期笔记：AI百万实盘（MillionfundN）
 
-## localStorage 致命陷阱
-- 用户数据全在 localStorage，key 集中 `src/utils/storage.ts` 的 `STORAGE_KEYS`。`checkVersionAndClearCache()` 版本变更会删命中 `CACHE_PREFIXES`（`fund_`/`api_`/`market_`/`estimate_`）且不在 `preservedKeys` 白名单的 key——前缀开头的用户数据 key 必须登记，否则静默清空（事故：`fund_t_trades` 2026-09-05 被清空）。
-- 新增 UI 偏好 key 优先用不带前缀的名字（双保险）。白名单：watchlist/holdings/trades/t_trades/net_values/source_filter/app_version/starred_funds/panorama_col_widths/panorama_account_order/panorama_account_heights/intraday_return_series。
+## localStorage 与数据结构
+- 用户数据 key 集中在 `src/utils/storage.ts`；`checkVersionAndClearCache()` 会删命中 `CACHE_PREFIXES`（`fund_`/`api_`/`market_`/`estimate_`）且不在 `preservedKeys` 的 key。新 UI 偏好用无前缀名；前缀开头的用户 key 必须进白名单（事故：`fund_t_trades` 被清空）。白名单：watchlist/holdings/trades/t_trades/net_values/source_filter/app_version/starred_funds/panorama_col_widths/panorama_account_order/panorama_account_heights/intraday_return_series。
+- 普通交易 `fund_trades`；做T `fund_t_trades`（一买一卖配对归档）。`TradeType='buy'|'sell'|'dividend'|'auto_invest'`：绝不写 `type==='buy'?A:B`；展示 `tradeTypeLabel(type)`，资金/份额方向 `isBuySide(type)`（buy||auto_invest）；画K线买卖点须白名单 `buy`/`sell`（定投不画）。
+- 定投：刷新时 `executeDueDCAs(today)`，同日不重扣，不补过去交易日。`getTodayFirstBuyCorrection` 整体覆盖 holding.shares，必须保留 `if(trades.some(t=>t.type==='auto_invest'))return null` 守卫。
 
-## 数据结构与 TradeType 铁律
-- 普通交易 `fund_trades`；做T记录 `fund_t_trades`（一买一卖配对归档，原两条从 `fund_trades` 移除）。
-- `TradeType='buy'|'sell'|'dividend'|'auto_invest'`。**绝不写 `type==='buy'?A:B`**（会把定投/分红错判）。展示用 `tradeTypeLabel(type)`；资金/份额方向用 `isBuySide(type)`（=buy||auto_invest）。**例外**：画K线买卖点要白名单 `type==='buy'||type==='sell'`（定投不画）；MiniKLineChart(2处)/OKXChart 遍历 trades 默认不过滤类型，不显式加白名单定投会被画成绿色卖点。
-- 定投：刷新时 `executeDueDCAs(today)` 建 `auto_invest`+扣现金+加份额，`lastExecutedDate` 防同日重扣；只在网页打开刷新时跑，过去交易日不补买。`getTodayFirstBuyCorrection` 返回值整体覆盖 holding.shares（只按唯一 buy 重算），当天有定投已被守卫挡掉（`if(trades.some(t=>t.type==='auto_invest'))return null`），改此函数务必保留守卫。
+## 定投云端 + 备份/恢复
+- 定投云 = 独立 gist `dca-sync.json`（`src/api/dcaCloud.ts`），整库备份云 = `fund-holdings-backup.json`（`gist.ts`），两端须配同一 Token。唯一入口 `executeDueDCAsCloud(today)`；确定性 id `dcaTradeId(planId,date)`（planId 本身以 `dca_` 开头，禁反解）是幂等基石。四分支：云端 done→恢复；claimed 未超时(5min)→退避；无/过期→认领→二次校验→本地执行→发 done；本机已执行云端无台账→补发。`reconcilePlans` TODAY-GUARD：updatedAt 较新者胜、执行标记取较大日期；add/update 打 `updatedAt`。`findDcaGist` 三态 + `bootstrapDcaCloudState` 解决新 Token 永久卡「本地」死锁（`per_page=100` 边角风险）。
+- `BackupActions.vue`（全景/持仓共用，props 全默认 true，恢复 `emit('restored')`）。payload v1.2：holdings/summary/aiTracking/baiduOcrConfig/trades/tTrades/starredFunds/watchlist/dcaPlans/dcaDailyRates；云备份额外 `fundNetValues`；市值运行时字段永不进备份。恢复铁律：`applyBackupData` 先写回全部数据（新字段 `if(Array.isArray(jsonData.x)) saveX(...)`），**最后** `holdingStore.initHoldings()`。`findBackupGist` 精确文件名优先、排除定投 gist。现金对象整对象覆盖；市值恢复后手机联网重算。
 
-## 定投云端化 + 协调（2026-10-26/28）
-- 云端=独立 GitHub Gist（`src/api/dcaCloud.ts`，文件名 `dca-sync.json`、描述"定投计划云端同步"），与整库备份 gist（`fund-holdings-backup.json`，描述"基金持仓数据备份 - AI百万实盘"）**完全独立**。两端必须配同一个 GitHub Token，缺任一 gist 都不行。
-- 唯一入口 `executeDueDCAsCloud(today)`（`src/utils/dca.ts`）；调用方：DCAPage/PanoramaDashboard/Home.vue(手机)。确定性交易 id `dcaTradeId(planId,date)=dca_<planId>_<date>` 是幂等基石；⚠️ planId 本身以 `dca_` 开头，禁止字符串反解。
-- 幂等两层：本地 `lastExecutedDate===today` 且确定性 trade id 已存在→跳过。四分支：云端 done→幂等恢复；claimed 他人未超时(5min)→退避；无/过期→认领→二次校验→本地执行→发 done；本机已执行云端无台账→补发。
-- `reconcilePlans` TODAY-GUARD：`updatedAt` 较新者胜；执行标记取较大日期（防陈旧云端抹掉今天已执行）。`DCAPlan.updatedAt?` add/update 打戳。手机端无 Token 退化纯本地。
-- **引导死锁 bug（已修）**：`executeDueDCAsCloudCore` 的 `!cloud` 分支旧代码在 dca gist 不存在时直接本地执行，`writeDcaCloudState` 只在 cloud 非空分支调用 → gist 永不创建 → 新 Token 永久卡"本地"徽标。修复：`findDcaGist` 三态(找到/notfound/error) + `bootstrapDcaCloudState(plans)` 仅 notfound 时创建 + `!cloud` 先引导再重读。`findDcaGist` 用 `per_page=100`，gist 超 100 个会漏匹配（边角风险）。
+## 估值与刷新短路
+- `useFundValuation`=估值层，`holdingStore.updateHoldingWithAccurateData`=收益层；勿内联估值。
+- `navIsCurrent` 决定今天交易能否用此净值确认（绝不能用 `dataSource!=='nav'` 代替）；`isNav` 决定 currentValue 是净值/估值。交易时段估值失败强制 `currentValue=0`；净值快照只在价格>0 时写入，`currentValue<=0` 且本地无有效价时用 `data.nav` 兜底（不覆盖有效价）。
+- 两个「今天」：`getCalendarDateStr()` 自然日（估值/交易守卫/缓存新鲜度）；`getProgressDateStr()` 仅进度条（9点前/非交易日归属上一工作日）。净值缓存窗口 `hour<18`。`holdingNavIsCurrent()` 必须同时判 `h.isNav===true`（holding.ts/useFundValuation.ts 两处）。
+- 买入口径双模式（`src/composables/useFundPurchase.ts`）：批量录入「今天买入」勾选→`commitFundPurchase`（买点=今天、盘中标 estimated，净值出后重算份额）；不勾→`commitHistoricalHolding`（`data.nav` 算份额、navDate 买点、不动现金）。`resolveAddValue()` 无估值也标 estimated。Detail/全景「调成本」独立。
+- QDII「已更新但 0%」：`pingzhongdata` 时间戳早一交易日且 QDII JZZZL 空→`reconcileSuspiciousNavChange` 先相邻净值反算涨幅，再走 `fetchNetValueHistory`（f10/lsjz JSONP，Referer 仅 localhost/capacitor://localhost/东财）；`officialnav_<code>` 缓存 10min；`shouldRecheckZeroChange()` 每基金每日放行一次重拉。
+- 刷新短路排查：①`isUpdated` 粘性布尔，跳过条件用 `holdingNavIsCurrent(h)` 不传 today，快路径按进度条口径重算写回；②`fetchFundEstimateFast` 非交易时间且非 force 直接返缓存；③`fetchFundAccurateData` 估值分支须带 `inTradingTime` 守卫；④QDII 开关手动，不自动推导。
 
-## 备份/恢复（BackupActions.vue）
-- 抽出为 `src/components/BackupActions.vue`，全景+持仓共用。Props 全默认 true：showLocalBackup/showLocalRestore/showCloudBackup/showCloudRestore/size/buttonClass。恢复成功 `emit('restored')`，全景监听调 `refreshAll(true)`。
-- payload v1.2：holdings/summary/aiTracking/baiduOcrConfig/trades/tTrades/starredFunds/watchlist/`dcaPlans`/`dcaDailyRates`；云备份额外带 `fundNetValues`。加字段只改 `buildBackupPayload` 两处。市值(marketValue)是运行时字段，永不进备份。
-- **恢复铁律**：`applyBackupData` 先写回全部数据（trades/cash/dcaPlans/fundNetValues/starred…），**最后**才 `holdingStore.initHoldings()`；新字段必须 `if(Array.isArray(jsonData.x)) saveX(...)`，不能无条件写默认值。旧顺序会让自愈买点用旧交易、净值快照晚落盘、定投幂等缺 dcaPlans。
-- 市值恢复后由手机端联网重算，恢复瞬间部分基金市值可能与备份时刻略有差异——设计如此。现金(`panoramaAccountCash`)不经计算，PC 显示=备份抓取=还原整对象覆盖；对不上只可能是恢复到旧 gist 或还原静默失败。
-- `gist.ts` `findBackupGist` **精确文件名 `fund-holdings-backup.json` 优先**，再兜底描述匹配，且排除定投 gist；模糊匹配会"写到 A 读到 B"恢复到旧数据。
+## 口径铁律
+- 累计/收益率一律 `addedGain=(现价-买价)/买价`（利润÷成本），**禁用 `profitRate`**（利润÷市值），`profitRate=1-1/(1+addedGain/100)`。注意 `holdingStore.profitRate` 是÷市值；Detail.holdingDetails.profitRate 本地重算成÷买价。Holding 顶部「收益率」=真组合ROI。
 
-## 估值架构与字段语义
-- `useFundValuation`=估值层；`holdingStore.updateHoldingWithAccurateData`=收益层。估值页面复用 composable，勿内联。
-- `fetchFundAccurateData`：`navIsCurrent`（今天交易能否用此净值确认只看它，绝不能用 `dataSource!=='nav'` 代替）；`isNav`（currentValue 是净值/估值的唯一判定出口）。交易时间内估值拉取失败强制 `currentValue=0`（保护市值不被旧净值污染），星标K线回退 `nav` 兜底。
-- **净值快照不可被 0 污染（11-23）**：只在价格>0 时 `updateFundNetValue`；`currentValue<=0` 且本地无有效价格时用 `data.nav` 兜底算市值（isNav=true/dataSource='local_cache'/valueDate=navDate），绝不覆盖本地有效价格。反例 011062 债基写 0 上传，恢复后市值 0。
-- **两个「今天」分开**（共用 `isNavUpToDate`，传不同 today）：`getCalendarDateStr()` 自然日（估值/交易守卫/缓存新鲜度）；`getProgressDateStr()` 仅进度条用（9点前/非交易日归属上一工作日，`isWorkday()` 借 `isHolidaySync`）；净值缓存窗口 `hour<18`。
-- **`holdingNavIsCurrent()` 必须同时判 `h.isNav===true`**（11-24）：盘中估值 valueDate 也是今天，旧逻辑只比日期会把估值当"今日净值已出"。两处（holding.ts / useFundValuation.ts）都要有。
-- **买入口径双模式（11-24）**：批量录入每条有「今天买入」勾选（默认勾）。勾=今天新买入：收益字段禁用，走 `commitFundPurchase`，买点=今天，盘中估值标 `estimated/estimateAtTrade`，净值公布后重算份额；不勾=前几天买的补录：走 `commitHistoricalHolding`（`data.nav` 算份额、navDate 买点、收益反推 buyNetValue、不标 estimated、不动现金）。两条都在 `src/composables/useFundPurchase.ts`；单个添加只走新买入。`resolveAddValue()` 无估值时也标 estimated，否则债基永远按昨日净值成交。Detail/全景长按右键「调成本」是独立功能（昨日 nav 换算份额，不动）。
-- **QDII「已更新但 0%」坑（11-30 已修）**：东财 `pingzhongdata` 的 `Data_netWorthTrend` 两个缺陷——x 时间戳比官方净值日期早一个交易日；QDII 新净值官方 JZZZL 为空使 equityReturn=0。`reconcileSuspiciousNavChange` 先用相邻两期净值本地反算涨幅，再尽力走 `fetchNetValueHistory`（f10/lsjz JSONP，按 Referer 放行：仅 localhost/capacitor://localhost/东财域名，失败保留反算结果并用 `getNextWorkdaySync()` 顺延日期）。`officialnav_<code>` 缓存 10min。`todayChange='0.00'` 落盘后快路径会永久复用 → `shouldRecheckZeroChange()` 在 holding.ts/useFundValuation.ts 每基金每日放行一次重拉。不要用 `dataSource==='nav'` 或 `equityReturn` 判涨幅真实性，仍以 `isNav`/`navIsCurrent` 为准。
+## 星标K线（StarKLinePanel，3处复用）
+- 独立页 StarKLine.vue、全景第二列（传 `liveFundData`）、手机版 MobileStarKLine.vue；增删靠 window `starred-funds-changed`。`MiniKLineChart.realtime` 父传则不自取；估值只认 `isNav`。
+- 点击命中：与 `drawChart` 共用 `extendedPerfData`/`hasExtension`/`todayStr`，统一 `resolveTradePointIndex()`：①精确匹配 filtered→②今天用延伸点（无延伸点不画，禁 7 天兜底）→③仅过去日期允许 `findDateIndex` 兜底。买卖点与 T 紫点同池按距离竞争，等距紫点优先。Y范围 `toY` 必须含 HS300 与成本线返回。
+- `STARRED_FUNDS` 为 `StarredFundMeta[]` 快照，删持仓后 fundInfoMap 兜底仍显示；`updateStarredFundMeta()` 不广播事件。窄图两行信息条用 `computeLayout`；`topRightReserve` 让开右上按钮。
 
-## 刷新短路（数据不对先查这）
-1. `isUpdated` 粘性布尔陷阱：两处跳过条件改 `holdingNavIsCurrent(h)`，**必须不传 today**（默认自然日），不能用 `getProgressDateStr()`（QDII 09:00 前恒 true 致不重拉）。快路径须按进度条口径重算写回 `isUpdated`。
-2. `fetchFundEstimateFast`：非交易时间且 `forceRefresh=false` 直接返持久化缓存。
-3. `fetchFundAccurateData` 估值分支必须带 `inTradingTime` 守卫（isWeekday && isTradingHours 9:30-11:30∪13:00-15:00），否则非交易时间拿上一交易日快照盖真净值。
-4. QDII 判定按设计用持仓手动开关，不要自动从接口推导覆盖。
+## 全景大屏 / 账户曲线 / 观察账户
+- `PanoramaDashboard.vue` 4列：0=Portfolio 1=K线全景 2=策略分析+北美产业+量化观察 3=AI追踪+交易记录；「AI交易分析」及 `analyzeTrades` 已 `[TEMP-DISABLED]`。flex+百分比 flexBasis、列间 resizer 总和100%、`MIN_WIDTH=15%`、默认 `[37,28,35]`；col4 2段默认 `[44,56]`；左列账户块拖拽排序 `panorama_account_order`、块间 resizer `panorama_account_heights`（`MIN_ACCOUNT_HEIGHT=80`）。隐藏底栏含 panorama；交易记录按实际交易自然日倒序。
+- `AccountReturnCurve.vue` sparkline 读 `getIntradaySeries`；`src/utils/intradayReturn.ts` 仅交易时段（工作日 570~900 分钟）落盘 `intraday_return_series`，每天每账户≤320点、保留5天；钩子在 `stores/holding.ts refreshEstimates()` finally。
+- 量化观察=`source==='observe'` 持仓。删基金=持仓+自选一起清（`removeHolding` ↔ `fundStore.removeFund` 互调幂等）。
 
-## 口径铁律：累计/收益率一律用 addedGain（真ROI）
-- `addedGain=(现价-买价)/买价`（利润÷成本）；**禁止 `profitRate`**（利润÷市值）。`profitRate=1-1/(1+addedGain/100)`。易错：`holdingStore.profitRate` 是÷市值；Detail.holdingDetails.profitRate 本地重算成÷买价（变量名误导）。全景左列/观察「累计」、星标K线信息条用 addedGain；Holding 顶部「收益率」=真组合ROI（`totalCost`=Σ份额×买价，总收益÷总成本）。
+## QDII 重仓股
+- DEV 走 `/fund-detail/{code}.html`（Vite 代理），线上走 `FundMNInverstPosition`，改规则须两边同步。韩股/台股无 `<a href>`，从 `stockcode="stock_XXXXXX"`+`title` 取，市场号取 href `0./1./116./105./106.`。
+- `resolveHoldingMarket()` 无明确市场号绝不按 6 位数字猜 A 股（韩股 000660、台股 2308）。韩/台涨跌幅走 `push2.eastmoney.com/api/qt/stock/get` 单只查，KRX=`177`、TWSE=`178`，`f170`÷100；须用 `f58` 名称+`f57` 代码双重校验。持久化缓存 `topholdings_persist_v3_*`，改解析须升版。
 
-## 星标K线（StarKLinePanel）= 唯一展示层，3处复用
-- `src/components/StarKLinePanel.vue`：独立页 `views/StarKLine.vue`、全景第二列（传 `liveFundData`）、手机版 `views/MobileStarKLine.vue`。增删靠 window `starred-funds-changed` 事件。`MiniKLineChart.realtime` prop 父传则不自取；估值只认 `isNav`。
-- **点击命中铁律**：`handleCanvasClick` 必须与 `drawChart` 用同一套坐标（`extendedPerfData`/`hasExtension`/`todayStr`，`toX` 用 `extendedPerfData.length`），取最近命中而非首命中。2026-12-01 起统一走 `resolveTradePointIndex()`：①日期精确匹配 filtered → ②今天用延伸点（无延伸点直接不画，禁 7 天兜底吸到前一天）→ ③仅非今天的过去日期允许 `findDateIndex` 兜底。普通买卖点与 T 紫点同池按距离竞争，等距紫点优先（紫点后画在上层）。Detail 页 OKXChart 是把今日估值并进数据数组再统一 findDateIndex，位置永远正确；Mini 不允许「绘制兜底、点击严格」两套坐标。
-- **Y范围铁律**：点击 `toY` 必须含 HS300 返回（`showHS300Line`）和成本线返回（`costNavValue>0`），与 `drawChart` 的 `allReturns` 一字不差。
-- 星标快照：`STARRED_FUNDS` 为 `StarredFundMeta[]`（每只冗余 name/addedGain/buyNetValue/source/isQDII）；删持仓后 `fundInfoMap` 用快照兜底仍显示（与量化观察删除语义无关，别误改）。`updateStarredFundMeta()` 不广播 `starred-funds-changed`（死循环）；快照刷新仅持仓存在时。
-- 窄图信息条（`width<280 && height>=130` 两行）用 `computeLayout` 共用；`topRightReserve` 让开右上按钮，改按钮只动 `StarKLinePanel.controlReserve`。
+## 节假日双表 + QDII 定投门控（2026-12-25）
+- `src/utils/holiday.ts`：`Market='CN'|'US'` 贯通；内置中国表 2024–2027（`// >>> CHINA_TABLE_START`…`END`），每年 11 月后跑 `npm run update-holidays` 刷新（`--years`/`--dry-run`）。美股 `computeUSOffDays(year)` 按 NYSE 规则自动生成任意年份 10 个休市日（复活节 Meeus 算法、`lastWeekday` 防月溢出、元旦逢周六顺延到上一年 12/31），内置表仅离线兜底。`refreshHolidayTable()` 拉 timor 当年+次年（Node 脚本必须浏览器 UA），缓存 key `holiday_cn_cache_v2`/`holiday_cn_cache_update_v2`，每天最多一次；手机与电脑同份 dist、算法一致。
+- `navDate.ts isWorkday(dateStr, market='CN')` 透传；`dca.ts planMarket(plan)`（isQDII→'US'）；`isScheduledDay`/`nextScheduledDate`/云 `duePlans` 均带 market；QDII 遇美股休市 `skipped(market_closed)`（DCASkippedItem.reason 三值 `no_value|insufficient_cash|market_closed`），页面 pending 与「下次执行」同步改口径。
 
-## 全景大屏（PanoramaDashboard.vue）
-- 4列：0=Portfolio 1=K线全景 2=量化观察+AI追踪 3=交易记录+AI分析。flex+百分比 flexBasis，列间 resizer（12px/3px），拖拽守恒总和100%，`MIN_WIDTH=15%`，默认 `[37,28,35]`。左列账户块拖拽 ⋮⋮ 排序（`panorama_account_order`）、块间 resizer 调高（`panorama_account_heights`，`MIN_ACCOUNT_HEIGHT=80`）。隐藏底栏 `hiddenTabbarPages` 含 panorama；离开 `setTabbarForceShow(false)`。交易记录按实际有交易自然日倒序（`tradeDateStats`）。
-
-## 账户收益曲线（2026-10-17）
-- 账户头部 sparkline（58×18 全景 / 46×16 手机），组件 `src/components/AccountReturnCurve.vue`，读 `getIntradaySeries(todayKey,accountKey)` 画 SVG，涨红跌绿，含0基线虚线；<2点不画。数据层 `src/utils/intradayReturn.ts`：`recordIntradaySamples` 仅交易时段（工作日 570~900 分钟）落盘 `localStorage['intraday_return_series']`（白名单已登记），每天每账户封顶320点、保留5天。采样钩子在 `stores/holding.ts` `refreshEstimates()` finally 调 `recordAccountReturnSamples()`（聚合 ali/TX/JD/other 的 marketValue/todayProfit，observe 跳过）。系统没开的那段交易时间无采样→左侧留白。
-
-## 量化观察账户 & 删除语义（2026-09-20）
-- 量化观察= `holdingStore.holdings` 里 `source==='observe'` 的账户，与 ali/TX/JD 平级。任意处「删除这个基金」=从账户（持仓）移除，全渠道一致：「删基金=持仓+自选一起清」（`removeHolding` 末尾 `removeFromWatchlist`，`fundStore.removeFund` 末尾 `useHoldingStore().removeHolding`，互调幂等）。
-
-## QDII 重仓股解析（2026-12-09）
-- DEV 走 `/fund-detail/{code}.html`（Vite 代理），线上走 `FundMNInverstPosition` 移动端接口，两条解析路径必须同时改。
-- 东财详情页 QDII 韩股/台股没有 `<a href>`，只有 `<div title>` + 第三列 `stockcode="stock_XXXXXX"`；只认 `<a>` 会漏（021662 只剩 3 只美股）。代码从 `stockcode` 取代码、`title` 取名、市场号取 href 的 `0./1./116./105./106.`。
-- `resolveHoldingMarket()`：无明确市场号时**绝不按 6 位数字猜 A 股**——韩股 000660/005930、台股 2308 都是数字，猜错显示同名 A 股涨跌幅；宁可 `market=''` 显示 `--`。移动端 `NEWTEXCH='--'` 同理。
-- 韩股/台股涨跌幅：东财 `push2.eastmoney.com/api/qt/stock/get`，secid 市场号 KRX=`177`、TWSE=`178`（suggest 接口 `MktNum` 可查）；`ulist.np` 批量不支持这两市场，必须单只查，`f170`÷100 是涨跌幅。按位数归 kr(6位)/tw(4位) 后必须用返回 `f58` 名称 + `f57` 代码双重校验，防 2330 撞日股。
-- 持仓持久化缓存 key 带版本（当前 `topholdings_persist_v3_*`）；解析规则或 market 语义变更必须升版，否则旧缓存永久命中（`forceRefresh` 只清内存缓存）。
+## R移动分位策略（rStrategy.ts）
+- 行情源 `qt.gtimg.cn/q=sz399006,sh000922`（脚本注入，`parts[3]` 点位、`parts[30]` 时间戳 YYYYMMDDhhmmss）；种子 `rStrategySeed.ts` 末日之后按日追加/同日替换末值，R=创业板/红利，窗口 1250 交易日。
+- **缓存冻结坑（12-25 修）**：旧逻辑非交易时段 + `fetchedDay===today` 直接复用同日缓存，导致 15:00 后永远停在 14:5x 盘中快照，两端各存不同盘中时刻→分位不一致；且面板 `refreshTick` 从不传 force，↻ 无效。现缓存带 `finalClose`（非交易时段 + 行情日<今天或已过 15:05 才算定稿），仅定稿同日缓存可复用；手动刷新经 `forceRefreshTick` → `load(true)` 强制重拉。新增缓存格式字段时旧缓存因无 `finalClose` 自动失效。
+- **历史 R 补尾（12-25）**：种子静态 .ts 作兜底，60s 刷新只发 1 个 `qt.gtimg.cn` 实时报价、本地重算滚动分位（~5ms），**绝不拉 5 年历史**。种子末日 < 今天时，每日一次从 `web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,60,qfq`（CORS `*`，`bar[2]` 是收盘）拉两指数最近 60 根日 K，补齐漏掉交易日 R 到内存 series；模块级 `tailBackfillDay` 标记当日、失败 5min 冷却重试，不写 localStorage。
 
 ## 通用坑
-- Home.vue 桌面/移动两套 UI：`.home-holdings-desktop`（原版）+ `.home-holdings-mobile`（手机分块），各自媒体查询切换。**改手机端绝不动物端，反之亦然**。外层切换容器勿复用 `.web-only`/`.mobile-only`（`.web-only.web-only{display:flex}` 命中所有）。
-- 构建 `npm run build` 失败（arm64 缺 x64 rollup，与代码无关）；验证用 `npx vue-tsc -b`（退出码0）。
-- Vue3 Boolean prop 不带 `withDefaults`→未传解析为 false；「默认 true」必须 `withDefaults(...,{x:true})`。父级 scoped CSS 写子组件内部须 `:deep()`。
-- Playwright mock：`**/pingzhongdata/*.js`→`var fS_name=..;var Data_netWorthTrend=[...]`；`fundgz` 回调名运行时 `fundgz_<ts>` 扫描 window；`**/*.js*` 才匹配带 `?v=`；`page.clock.install()` 须在 `goto` 前。探针改 60000→3000，完事 grep PROBE-TEMP 确认无残留。
+- Home.vue 桌面 `.home-holdings-desktop` 与手机 `.home-holdings-mobile` 两套 UI，改一端绝不动另一端；勿复用 `.web-only`/`.mobile-only`。
+- `npm run build` 在 arm64 常因缺 x64 rollup 失败（与代码无关）；用 `npx vue-tsc -b` 验证。
+- Vue3 Boolean prop 不带 `withDefaults` 未传解析为 false；「默认 true」须 `withDefaults(...,{x:true})`。父级 scoped CSS 写子组件内部须 `:deep()`。
+- Playwright mock：`**/pingzhongdata/*.js`；fundgz 回调名运行时 `fundgz_<ts>`；`**/*.js*` 匹配带 `?v=`；`page.clock.install()` 须在 `goto` 前；探针改 60000→3000，完事 grep 确认无残留。

@@ -16,7 +16,8 @@ import {
   PANORAMA_ACCOUNT_KEYS
 } from '@/utils/storage'
 import StarKLinePanel from '@/components/StarKLinePanel.vue'
-import { analyzeTrades, type TradeAnalysisResult } from '@/utils/aiAnalyzer'
+// [TEMP-DISABLED] 全景大屏「AI 交易分析」模块已隐藏，相关分析逻辑暂不执行
+// import { analyzeTrades, type TradeAnalysisResult } from '@/utils/aiAnalyzer'
 import { fetchMarketIndicesFast, fetchGlobalIndices, fetchFundAccurateData, fetchLatestNetValue, fetchNetValueHistoryFast, fetchTopHoldings, fetchIndexTimeShare, getIndexSecid, type MarketIndexSimple, type GlobalIndex, type HoldingStock, type IndexTimeShare } from '@/api/fundFast'
 import { useFundValuation } from '@/composables/useFundValuation'
 import { useFundUpdateStatus } from '@/composables/useFundUpdateStatus'
@@ -163,8 +164,9 @@ function toggleAutoRefresh() {
 
 // 刷新闪动标记：每次刷新后递增，触发 fm-today 动画
 const flashTick = ref(0)
-// [WHAT] 策略分析面板刷新信号：全景手动/自动刷新时自增，面板内部同日走缓存
+// [WHAT] 策略分析面板刷新信号：自动刷新自增走缓存；手动 ↻ 自增 forceRefreshTick 强制重拉实时指数
 const strategyRefreshTick = ref(0)
+const strategyForceRefreshTick = ref(0)
 const flashActive = ref(false)
 watch(flashTick, async () => {
   flashActive.value = false
@@ -176,7 +178,7 @@ watch(flashTick, async () => {
 // ============ 列宽拖拽调整 ============
 // [WHAT] 全景大屏四列宽度可拖拽调整，持久化到 localStorage
 // [WHY] 用户需要根据内容多少自由分配各列宽度
-// 列序: 0=Portfolio 1=K线全景 2=量化观察+AI追踪 3=交易记录+AI分析
+// 列序: 0=Portfolio 1=K线全景 2=策略分析+北美产业+量化观察 3=AI追踪+交易记录
 const COL_COUNT = 4
 const MIN_COL_WIDTH = 12  // 每列最小 12%（4 列最多占 48%，不会互相挤没）
 const RESIZER_WIDTH = 12  // 与 .col-resizer 的 flex-basis 保持一致
@@ -268,10 +270,10 @@ function onDragEnd() {
 }
 
 // ============ 列内模块垂直拖拽调整 ============
-// [WHAT] 列3（策略分析+美区+AI追踪）、列4（量化观察+AI分析+交易记录）内部模块高度可上下拖拽
+// [WHAT] 列3（策略分析+美区+量化观察）、列4（AI追踪+交易记录）内部模块高度可上下拖拽
 // [HOW] 类似水平拖拽，用 flexBasis 百分比控制，拖拽时调整相邻两模块比例
-// 列3模块: 0=策略分析 1=美区产业 2=AI追踪
-// 列4模块: 0=量化观察 1=AI交易分析 2=交易记录
+// 列3模块: 0=策略分析 1=美区产业 2=量化观察
+// 列4模块: 0=AI追踪 1=交易记录（AI交易分析暂隐藏，由 3 段缩为 2 段）
 // [WHAT] 高度比例从 localStorage 读取，拖拽结束后落盘，避免每次重拖
 const savedModuleHeights = getPanoramaModuleHeights()
 const rowHeightsCol3 = ref<number[]>([...savedModuleHeights.col3])
@@ -952,10 +954,11 @@ const qdTotal = computed(() => {
   }
 })
 
-// AI 分析（使用 liveFundData 作为 fundDataMap）
-const aiAnalysis = computed<TradeAnalysisResult>(() => {
-  return analyzeTrades(getTrades(), liveFundData.value)
-})
+// [TEMP-DISABLED] AI 交易分析暂不执行（模块已隐藏），避免无用的 analyzeTrades 计算
+// // AI 分析（使用 liveFundData 作为 fundDataMap）
+// const aiAnalysis = computed<TradeAnalysisResult>(() => {
+//   return analyzeTrades(getTrades(), liveFundData.value)
+// })
 
 // [WHY] 当天新增的转换：成本基准=当天净值，「累计」应为 0（当天真实涨跌由「今日」字段展示）
 function isConversionSameDay(r: { date: string }): boolean {
@@ -1112,8 +1115,9 @@ async function refreshAll(forceRefresh: boolean = false) {
     // 3.5 刷新美区产业板块（并发，不阻塞主流程）
     loadUsSector()
 
-    // 3.6 策略分析面板跟着刷新（同日走缓存，不重复拉 JSONP）
-    strategyRefreshTick.value++
+    // 3.6 策略分析面板跟着刷新：手动 ↻ 强制重拉收盘定稿，自动刷新只在非交易时段复用已定稿缓存
+    if (forceRefresh) strategyForceRefreshTick.value++
+    else strategyRefreshTick.value++
 
     // 4. K线全景列跟着刷
     // [WHAT] 实时估值已经由上面的 loadFundData → liveFundData 自动带过去（图会自己重绘）；
@@ -1158,7 +1162,8 @@ function goDetail(code: string) {
   window.open(`/detail/${code}`, '_blank')
 }
 function goPortfolio() { router.push('/portfolio') }
-function goTradeCenter() { router.push('/trade-center') }
+// [TEMP-DISABLED] AI 交易分析模块详情入口
+// function goTradeCenter() { router.push('/trade-center') }
 function goAITracking() { router.push('/ai-tracking') }
 
 // ============ 长按快捷操作 ============
@@ -1656,18 +1661,19 @@ function getTrackChangeClass(r: any, type: 'sell' | 'buy') {
   const value = type === 'sell' ? (r.sellChange || 0) : (r.buyChange || 0)
   return value >= 0 ? 'up' : 'down'
 }
-function getSignalIcon(signal: string) {
-  const map: Record<string, string> = { take_profit: '🎯', buy_back: '🔄', cut_loss: '🛑', add_on_dip: '📉', observe: '👀' }
-  return map[signal] || '⚪'
-}
-function getSignalLabel(signal: string) {
-  const map: Record<string, string> = { take_profit: '止盈', buy_back: '回补', cut_loss: '止损', add_on_dip: '补仓', observe: '观察' }
-  return map[signal] || '观望'
-}
-// 根据基金 code 查找 AI 交易信号
-function getFundSignal(fundCode: string) {
-  return aiAnalysis.value.signals?.find((s: any) => s.fundCode === fundCode)
-}
+// [TEMP-DISABLED] AI 交易分析相关信号辅助函数（随模块一起隐藏）
+// function getSignalIcon(signal: string) {
+//   const map: Record<string, string> = { take_profit: '🎯', buy_back: '🔄', cut_loss: '🛑', add_on_dip: '📉', observe: '👀' }
+//   return map[signal] || '⚪'
+// }
+// function getSignalLabel(signal: string) {
+//   const map: Record<string, string> = { take_profit: '止盈', buy_back: '回补', cut_loss: '止损', add_on_dip: '补仓', observe: '观察' }
+//   return map[signal] || '观望'
+// }
+// // 根据基金 code 查找 AI 交易信号
+// function getFundSignal(fundCode: string) {
+//   return aiAnalysis.value.signals?.find((s: any) => s.fundCode === fundCode)
+// }
 
 // 净/估标签：某基金当天是否已更新净值（liveFundData.isNav）
 function navTagOf(code: string): '净' | '估' {
@@ -1991,12 +1997,14 @@ const aiLiveIsNavMap = computed(() => {
                         </span>
                         <span class="fm-value">{{ (fund.currentValue ?? 0).toFixed(3) }}</span>
                         <span v-if="fund.fundScore" class="fm-score" :class="'level-' + fund.fundScore.level">{{ fund.fundScore.level }}</span>
+                        <!-- [TEMP-DISABLED] AI 交易信号图标（随 AI 交易分析模块一起隐藏）
                         <span
                           v-if="getFundSignal(fund.code)"
                           class="fm-ai-signal"
                           :class="'signal-' + getFundSignal(fund.code).signal"
                           :title="'AI建议：' + getSignalLabel(getFundSignal(fund.code).signal)"
                         >{{ getSignalIcon(getFundSignal(fund.code).signal) }}</span>
+                        -->
                       </div>
                       <div class="fm-row-bottom-right">
                         <span class="fm-market">{{ fmtMoney((fund.currentValue ?? 0) * (fund.shares ?? 0)) }}</span>
@@ -2091,7 +2099,7 @@ const aiLiveIsNavMap = computed(() => {
       <section class="col col-center" :style="colStyle(2)" ref="colCenterRef">
         <!-- 策略分析（R策略滚动分位版：当前 R 值、应有持仓、规则、最近切换） -->
         <div class="panel-block panel-block-strategy" :style="rowStyle(3, 0)">
-          <StrategyAnalysisPanel :refresh-tick="strategyRefreshTick" />
+          <StrategyAnalysisPanel :refresh-tick="strategyRefreshTick" :force-refresh-tick="strategyForceRefreshTick" />
         </div>
 
         <!-- 垂直拖拽分隔条：策略分析 | 美区产业 -->
@@ -2130,7 +2138,7 @@ const aiLiveIsNavMap = computed(() => {
           <div v-else class="empty-hint">暂无数据</div>
         </div>
 
-        <!-- 垂直拖拽分隔条：美区产业 | AI追踪 -->
+        <!-- 垂直拖拽分隔条：美区产业 | 量化观察 -->
         <div
           class="row-resizer"
           :class="{ active: draggingRowResizer?.col === 3 && draggingRowResizer?.index === 1 }"
@@ -2138,55 +2146,8 @@ const aiLiveIsNavMap = computed(() => {
           @touchstart="onRowResizerTouchStart($event, 3, 1)"
         ><div class="row-resizer-handle"></div></div>
 
-        <!-- AI 追踪 -->
-        <div class="panel-block panel-block-tracking" :style="rowStyle(3, 2)">
-          <div class="panel-header">
-            <span class="panel-title">🤖 AI 追踪</span>
-            <span class="panel-sub">{{ aiTrackStats.success }}/{{ aiTrackStats.total }} 成功</span>
-            <span class="panel-link" @click="goAITracking()">详情 →</span>
-          </div>
-          <div class="track-list" v-if="aiTrackRecords.length > 0">
-            <div 
-              v-for="record in aiTrackRecords" 
-              :key="record.id"
-              class="track-row"
-              :class="getTrackStatusClass(record)"
-            >
-              <div class="track-funds">
-                <FundName :code="record.sellCode" :name="record.sellName || record.sellCode" :slice="6" class="track-fund-name" :live-is-nav-map="aiLiveIsNavMap" />
-                <span class="track-arrow">→</span>
-                <FundName :code="record.buyCode" :name="record.buyName || record.buyCode" :slice="6" class="track-fund-name" :live-is-nav-map="aiLiveIsNavMap" />
-                <span class="track-diff" :class="isConversionSameDay(record) ? '' : (getTrackSuccess(record) ? 'up' : 'down')">
-                  {{ getTrackDiff(record) >= 0 ? '+' : '' }}{{ getTrackDiff(record).toFixed(2) }}%
-                </span>
-              </div>
-              <div class="track-changes">
-                <span class="track-change-item" :class="getTrackChangeClass(record, 'sell')">
-                  卖 <span class="track-today-tag" :class="record.sellToday >= 0 ? 'up' : 'down'">{{ navTagOf(record.sellCode) }}{{ fmtPct(record.sellToday) }}</span>累{{ fmtPct(record.sellChange || 0) }}
-                </span>
-                <span class="track-change-item" :class="getTrackChangeClass(record, 'buy')">
-                  买 <span class="track-today-tag" :class="record.buyToday >= 0 ? 'up' : 'down'">{{ navTagOf(record.buyCode) }}{{ fmtPct(record.buyToday) }}</span>累{{ fmtPct(record.buyChange || 0) }}
-                </span>
-              </div>
-            </div>
-            <div v-if="aiTrackRecords.length > 8" class="track-more">+{{ aiTrackRecords.length - 8 }} 调仓记录</div>
-          </div>
-          <div v-else class="empty-hint">暂无 AI 调仓记录</div>
-        </div>
-      </section>
-
-      <!-- 拖拽分隔条 3：量化观察 | 交易记录 -->
-      <div
-        class="col-resizer"
-        :class="{ active: draggingResizer === 2 }"
-        @mousedown="onResizerMouseDown($event, 2)"
-        @touchstart="onResizerTouchStart($event, 2)"
-      ><div class="col-resizer-handle"></div></div>
-
-      <!-- ========== 右列：量化观察 + AI 交易分析 + 交易记录 ========== -->
-      <section class="col col-right" :style="colStyle(3)" ref="colRightRef">
-        <!-- 量化观察 -->
-        <div class="panel-block panel-block-observe" :style="rowStyle(4, 0)">
+        <!-- 量化观察（第三列最下面） -->
+        <div class="panel-block panel-block-observe" :style="rowStyle(3, 2)">
           <div class="panel-header">
             <span class="panel-title">🔍 量化观察</span>
             <span class="panel-sub">{{ observeHoldings.length }} 只观察中</span>
@@ -2220,16 +2181,61 @@ const aiLiveIsNavMap = computed(() => {
           </div>
           <div v-else class="empty-hint">暂无观察标的</div>
         </div>
+      </section>
 
-        <!-- 垂直拖拽分隔条：量化观察 | AI交易分析 -->
-        <div
-          class="row-resizer"
+      <!-- 拖拽分隔条 3：量化观察 | AI追踪 -->
+      <div
+        class="col-resizer"
+        :class="{ active: draggingResizer === 2 }"
+        @mousedown="onResizerMouseDown($event, 2)"
+        @touchstart="onResizerTouchStart($event, 2)"
+      ><div class="col-resizer-handle"></div></div>
+
+      <!-- ========== 右列：AI 追踪 + 交易记录（AI 交易分析暂隐藏） ========== -->
+      <section class="col col-right" :style="colStyle(3)" ref="colRightRef">
+        <!-- AI 追踪（第四列上半部分） -->
+        <div class="panel-block panel-block-tracking" :style="rowStyle(4, 0)">
+          <div class="panel-header">
+            <span class="panel-title">🤖 AI 追踪</span>
+            <span class="panel-sub">{{ aiTrackStats.success }}/{{ aiTrackStats.total }} 成功</span>
+            <span class="panel-link" @click="goAITracking()">详情 →</span>
+          </div>
+          <div class="track-list" v-if="aiTrackRecords.length > 0">
+            <div 
+              v-for="record in aiTrackRecords" 
+              :key="record.id"
+              class="track-row"
+              :class="getTrackStatusClass(record)"
+            >
+              <div class="track-funds">
+                <FundName :code="record.sellCode" :name="record.sellName || record.sellCode" :slice="6" class="track-fund-name" :live-is-nav-map="aiLiveIsNavMap" />
+                <span class="track-arrow">→</span>
+                <FundName :code="record.buyCode" :name="record.buyName || record.buyCode" :slice="6" class="track-fund-name" :live-is-nav-map="aiLiveIsNavMap" />
+                <span class="track-diff" :class="isConversionSameDay(record) ? '' : (getTrackSuccess(record) ? 'up' : 'down')">
+                  {{ getTrackDiff(record) >= 0 ? '+' : '' }}{{ getTrackDiff(record).toFixed(2) }}%
+                </span>
+              </div>
+              <div class="track-changes">
+                <span class="track-change-item" :class="getTrackChangeClass(record, 'sell')">
+                  卖 <span class="track-today-tag" :class="record.sellToday >= 0 ? 'up' : 'down'">{{ navTagOf(record.sellCode) }}{{ fmtPct(record.sellToday) }}</span>累{{ fmtPct(record.sellChange || 0) }}
+                </span>
+                <span class="track-change-item" :class="getTrackChangeClass(record, 'buy')">
+                  买 <span class="track-today-tag" :class="record.buyToday >= 0 ? 'up' : 'down'">{{ navTagOf(record.buyCode) }}{{ fmtPct(record.buyToday) }}</span>累{{ fmtPct(record.buyChange || 0) }}
+                </span>
+              </div>
+            </div>
+            <div v-if="aiTrackRecords.length > 8" class="track-more">+{{ aiTrackRecords.length - 8 }} 调仓记录</div>
+          </div>
+          <div v-else class="empty-hint">暂无 AI 调仓记录</div>
+        </div>
+
+        <!-- [TEMP-DISABLED] AI 交易分析模块及上下分隔条（保留注释，需要时取消注释并恢复 col4 高度为 3 段）
+        <div class="row-resizer"
           :class="{ active: draggingRowResizer?.col === 4 && draggingRowResizer?.index === 0 }"
           @mousedown="onRowResizerMouseDown($event, 4, 0)"
           @touchstart="onRowResizerTouchStart($event, 4, 0)"
         ><div class="row-resizer-handle"></div></div>
 
-        <!-- AI 交易分析 -->
         <div class="panel-block panel-block-ai-analysis" :style="rowStyle(4, 1)">
           <div class="panel-header">
             <span class="panel-title">📊 AI 交易分析</span>
@@ -2242,7 +2248,6 @@ const aiLiveIsNavMap = computed(() => {
             <span class="panel-link" @click="goTradeCenter()">详情 →</span>
           </div>
 
-          <!-- 信号列表 -->
           <div class="ai-signal-list" v-if="aiAnalysis.signals.length > 0">
             <div 
               v-for="signal in aiAnalysis.signals.slice(0, 5)" 
@@ -2260,16 +2265,23 @@ const aiLiveIsNavMap = computed(() => {
           <div v-else class="ai-no-signal">✅ 暂无交易信号</div>
         </div>
 
-        <!-- 垂直拖拽分隔条：AI交易分析 | 交易记录 -->
-        <div
-          class="row-resizer"
+        <div class="row-resizer"
           :class="{ active: draggingRowResizer?.col === 4 && draggingRowResizer?.index === 1 }"
           @mousedown="onRowResizerMouseDown($event, 4, 1)"
           @touchstart="onRowResizerTouchStart($event, 4, 1)"
         ><div class="row-resizer-handle"></div></div>
+        -->
+
+        <!-- 垂直拖拽分隔条：AI追踪 | 交易记录 -->
+        <div
+          class="row-resizer"
+          :class="{ active: draggingRowResizer?.col === 4 && draggingRowResizer?.index === 0 }"
+          @mousedown="onRowResizerMouseDown($event, 4, 0)"
+          @touchstart="onRowResizerTouchStart($event, 4, 0)"
+        ><div class="row-resizer-handle"></div></div>
 
         <!-- 交易记录（按基金分组，Trader 同款 UI） -->
-        <div class="panel-block panel-block-trades" :style="rowStyle(4, 2)">
+        <div class="panel-block panel-block-trades" :style="rowStyle(4, 1)">
           <div class="panel-header">
             <span class="panel-title">📋 交易记录</span>
             <!-- 时间过滤下拉：按「交易日」而非自然日 -->
@@ -2779,7 +2791,7 @@ const aiLiveIsNavMap = computed(() => {
 .observe-added.up,
 .track-change-item.up,
 .track-diff.up,
-.signal-score.up,
+/* .signal-score.up, */
 .trade-return.up,
 .fm-today.up {
   color: var(--color-up) !important;
@@ -2792,7 +2804,7 @@ const aiLiveIsNavMap = computed(() => {
 .observe-added.down,
 .track-change-item.down,
 .track-diff.down,
-.signal-score.down,
+/* .signal-score.down, */
 .trade-return.down,
 .fm-added.down,
 .fm-today.down {
@@ -3812,7 +3824,7 @@ const aiLiveIsNavMap = computed(() => {
 .fm-score.level-C { background: rgba(66,165,245,0.2); color: #42a5f5; }
 .fm-score.level-D { background: rgba(120,144,156,0.2); color: #78909c; }
 
-/* AI 交易信号图标 */
+/* [TEMP-DISABLED] AI 交易信号图标
 .fm-ai-signal {
   font-size: 10px;
   line-height: 1;
@@ -3821,6 +3833,7 @@ const aiLiveIsNavMap = computed(() => {
   cursor: help;
   filter: drop-shadow(0 0 2px rgba(0,0,0,0.4));
 }
+*/
 
 .fm-code {
   font-size: 8px;
@@ -4004,7 +4017,7 @@ const aiLiveIsNavMap = computed(() => {
   line-height: 1;
 }
 
-/* AI追踪：占列2下半 */
+/* AI追踪：占列4上半 */
 .panel-block-tracking { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .panel-block-tracking .panel-header { flex-shrink: 0; }
 
@@ -4249,7 +4262,7 @@ const aiLiveIsNavMap = computed(() => {
   overflow: hidden;
 }
 
-/* 量化观察：列3第一块 */
+/* 量化观察：列3最下面 */
 .panel-block-observe {
   flex: 1;
   min-height: 0;
@@ -4258,14 +4271,12 @@ const aiLiveIsNavMap = computed(() => {
 }
 .panel-block-observe .panel-header { flex-shrink: 0; }
 
-/* AI 交易分析：列3第二块 */
+/* [TEMP-DISABLED] AI 交易分析模块样式（随模块一起隐藏）
 .panel-block-ai-analysis {
   flex: 0 0 auto;
 }
 .panel-block-ai-analysis .panel-header { flex-shrink: 0; }
 
-/* AI 交易分析：待处理信号数直接跟在「N 笔交易」后面 */
-/* 无信号=灰扑扑，有信号=琥珀色高亮 */
 .ai-signal-count {
   font-size: 11px;
   font-weight: 700;
@@ -4334,6 +4345,7 @@ const aiLiveIsNavMap = computed(() => {
   font-size: 12px;
   color: var(--text-secondary);
 }
+*/
 
 /* 交易记录 */
 .panel-block-trades { flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -4619,8 +4631,7 @@ const aiLiveIsNavMap = computed(() => {
 .col-right::-webkit-scrollbar,
 .observe-list::-webkit-scrollbar,
 .track-list::-webkit-scrollbar,
-.trade-list::-webkit-scrollbar,
-.ai-signal-list::-webkit-scrollbar {
+.trade-list::-webkit-scrollbar {
   width: 6px;
 }
 
@@ -4628,8 +4639,7 @@ const aiLiveIsNavMap = computed(() => {
 .col-right::-webkit-scrollbar-track,
 .observe-list::-webkit-scrollbar-track,
 .track-list::-webkit-scrollbar-track,
-.trade-list::-webkit-scrollbar-track,
-.ai-signal-list::-webkit-scrollbar-track {
+.trade-list::-webkit-scrollbar-track {
   background: transparent;
 }
 
@@ -4637,8 +4647,7 @@ const aiLiveIsNavMap = computed(() => {
 .col-right::-webkit-scrollbar-thumb,
 .observe-list::-webkit-scrollbar-thumb,
 .track-list::-webkit-scrollbar-thumb,
-.trade-list::-webkit-scrollbar-thumb,
-.ai-signal-list::-webkit-scrollbar-thumb {
+.trade-list::-webkit-scrollbar-thumb {
   background: var(--border-light);
   border-radius: 3px;
 }
