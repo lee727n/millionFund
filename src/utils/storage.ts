@@ -26,7 +26,7 @@ export const STORAGE_KEYS = {
   // [WHAT] 每个账户「当日收益曲线」分钟级采样序列（中性命名，不带 fund_/api_/market_/estimate_ 前缀，版本清理不会误删）
   INTRADAY_RETURN_SERIES: 'intraday_return_series',
   /** [WHAT] R 策略（滚动分位版）信号缓存。中性命名，版本清理不会误删，避免升级后重拉 12 个 JSONP */
-  R_STRATEGY_SIGNAL: 'r_strategy_percentile_v1',
+  R_STRATEGY_SIGNAL: 'r_strategy_percentile_v3',
   /** [WHAT] 策略曲线详情页用户自定义添加的基金曲线列表。中性命名，版本清理不会误删 */
   STRATEGY_CURVE_FUNDS: 'strategy_curve_funds_v1',
   // [WHAT] 需要在版本更新时清除的缓存 key 前缀

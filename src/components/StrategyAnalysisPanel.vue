@@ -30,6 +30,20 @@ watch(() => props.forceRefreshTick, () => load(true))
 const pctText = computed(() => signal.value ? `${(signal.value.percentile * 100).toFixed(1)}%` : '--')
 const rText = computed(() => signal.value ? signal.value.r.toFixed(4) : '--')
 const pctPos = computed(() => signal.value ? Math.min(Math.max(signal.value.percentile * 100, 0), 100) : 0)
+
+/** [WHAT] 与上一交易日比较的方向：'up' 涨红 / 'down' 跌绿 / 'flat' 持平灰色 - */
+function compareDir(cur?: number, prev?: number): 'up' | 'down' | 'flat' {
+  if (cur == null || prev == null) return 'flat'
+  const delta = cur - prev
+  if (Math.abs(delta) < 1e-9) return 'flat'
+  return delta > 0 ? 'up' : 'down'
+}
+const rDir = computed(() => compareDir(signal.value?.r, signal.value?.prevR))
+const cybDir = computed(() => compareDir(signal.value?.cybClose, signal.value?.cybPrevClose))
+const hlDir = computed(() => compareDir(signal.value?.hlClose, signal.value?.hlPrevClose))
+const pctDir = computed(() => compareDir(signal.value?.percentile, signal.value?.prevPercentile))
+const arrowOf = (dir: 'up' | 'down' | 'flat') => dir === 'up' ? '↑' : (dir === 'down' ? '↓' : '-')
+const dirClass = (dir: 'up' | 'down' | 'flat') => dir === 'up' ? 'sa-up' : (dir === 'down' ? 'sa-down' : 'sa-flat')
 // 分位 = lessCount ÷ windowSize = pctText
 const formulaText = computed(() => signal.value
   ? `分位 = ${signal.value.lessCount} ÷ ${signal.value.windowSize} = ${pctText.value}`
@@ -54,12 +68,16 @@ function openDetail() {
       <div class="sa-metrics">
         <div class="sa-metric">
           <div class="sa-metric-label">当前 R 值</div>
-          <div class="sa-metric-val">{{ rText }}</div>
-          <div class="sa-metric-sub">创业板 {{ signal.cybClose.toFixed(2) }} / 红利 {{ signal.hlClose.toFixed(2) }}</div>
+          <div class="sa-metric-val">{{ rText }}<span class="sa-arrow" :class="dirClass(rDir)">{{ arrowOf(rDir) }}</span></div>
+          <div class="sa-metric-sub sa-index-lines">
+            <span>创业板 {{ signal.cybClose.toFixed(2) }}<span class="sa-arrow" :class="dirClass(cybDir)">{{ arrowOf(cybDir) }}</span></span>
+            <span class="sa-index-sep">/</span>
+            <span>红利 {{ signal.hlClose.toFixed(2) }}<span class="sa-arrow" :class="dirClass(hlDir)">{{ arrowOf(hlDir) }}</span></span>
+          </div>
         </div>
         <div class="sa-metric">
           <div class="sa-metric-label">5 年滚动分位</div>
-          <div class="sa-metric-val" :class="signal.percentile <= 0.05 ? 'sa-cyb' : (signal.percentile >= 0.99 ? 'sa-hl' : '')">{{ pctText }}</div>
+          <div class="sa-metric-val" :class="signal.percentile <= 0.05 ? 'sa-cyb' : (signal.percentile >= 0.99 ? 'sa-hl' : '')">{{ pctText }}<span class="sa-arrow" :class="dirClass(pctDir)">{{ arrowOf(pctDir) }}</span></div>
           <div class="sa-metric-sub">{{ formulaText }}</div>
         </div>
       </div>
@@ -172,6 +190,12 @@ function openDetail() {
 .sa-metric-val.sa-cyb { color: #0f9d8a; }
 .sa-metric-val.sa-hl { color: #6b56b8; }
 .sa-metric-sub { font-size: 10px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sa-index-lines { display: flex; align-items: center; gap: 3px; white-space: nowrap; font-size: 9.5px; }
+.sa-index-sep { opacity: 0.5; }
+.sa-arrow { font-size: 11px; font-weight: 700; margin-left: 2px; vertical-align: 1px; }
+.sa-up { color: var(--up-color); }
+.sa-down { color: var(--down-color); }
+.sa-flat { color: var(--text-muted); }
 
 .sa-scale { padding: 6px 10px 0; }
 .sa-scale-top {
@@ -237,6 +261,7 @@ function openDetail() {
 
 /* 窄列自适应：全景第三列约 335px 宽时，5% 阈值与当前分位标签会重叠，拆成两行保持清晰 */
 @container (max-width: 520px) {
+  .sa-index-lines { font-size: 9px; gap: 2px; }
   .sa-scale-labels { height: 36px; }
   .sa-lb-0 { top: 0; left: 0; }
   .sa-lb-cur { top: 0; }

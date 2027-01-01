@@ -42,6 +42,7 @@
 - 行情源 `qt.gtimg.cn/q=sz399006,sh000922`（脚本注入，`parts[3]` 点位、`parts[30]` 时间戳 YYYYMMDDhhmmss）；种子 `rStrategySeed.ts` 末日之后按日追加/同日替换末值，R=创业板/红利，窗口 1250 交易日。
 - **缓存冻结坑（12-25 修）**：旧逻辑非交易时段 + `fetchedDay===today` 直接复用同日缓存，导致 15:00 后永远停在 14:5x 盘中快照，两端各存不同盘中时刻→分位不一致；且面板 `refreshTick` 从不传 force，↻ 无效。现缓存带 `finalClose`（非交易时段 + 行情日<今天或已过 15:05 才算定稿），仅定稿同日缓存可复用；手动刷新经 `forceRefreshTick` → `load(true)` 强制重拉。新增缓存格式字段时旧缓存因无 `finalClose` 自动失效。
 - **历史 R 补尾（12-25）**：种子静态 .ts 作兜底，60s 刷新只发 1 个 `qt.gtimg.cn` 实时报价、本地重算滚动分位（~5ms），**绝不拉 5 年历史**。种子末日 < 今天时，每日一次从 `web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,60,qfq`（CORS `*`，`bar[2]` 是收盘）拉两指数最近 60 根日 K，补齐漏掉交易日 R 到内存 series；模块级 `tailBackfillDay` 标记当日、失败 5min 冷却重试，不写 localStorage。
+- **日环比箭头（12-28）**：`computeSignal` 里 `rArr[last-1]`→`prevR`、`pctArr[last-1]`→`prevPercentile`；`qt.gtimg.cn` 的 `parts[4]` 是昨收 → `cybPrevClose`/`hlPrevClose`（缺失时由每日补尾的日 K 收盘表 `prevCloseFromMap` 兜底）。全部零额外请求。`StrategyAnalysisPanel` 对 R 值、创业板、红利、5年滚动分位统一显示 ↑红/↓绿/持平灰色 `-`（主题变量）；创业板/红利单行展示；缓存 key 现为 `r_strategy_percentile_v3`，加字段必须升版强制失效。
 
 ## 通用坑
 - Home.vue 桌面 `.home-holdings-desktop` 与手机 `.home-holdings-mobile` 两套 UI，改一端绝不动另一端；勿复用 `.web-only`/`.mobile-only`。

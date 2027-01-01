@@ -22,9 +22,13 @@ export interface RStrategySwitch {
 export interface RStrategySignal {
   date: string           // 最新数据日期
   r: number              // 当前 R = 创业板指 / 中证红利
+  prevR?: number         // 上一交易日 R（用于 R 值涨跌箭头）
   cybClose: number       // 创业板指收盘点位
   hlClose: number        // 中证红利收盘点位
+  cybPrevClose?: number  // 上一交易日创业板指收盘点位（用于涨跌箭头）
+  hlPrevClose?: number   // 上一交易日中证红利收盘点位（用于涨跌箭头）
   percentile: number     // 当前 5 年滚动分位（0~1）
+  prevPercentile?: number  // 上一交易日 5 年滚动分位（用于升降箭头）
   lessCount: number      // 窗口内严格小于当前 R 的天数（分位分子）
   windowSize: number     // 滚动窗口实际交易日数（分位分母）
   lowThreshold: number   // 窗口 5% 分位对应的 R 值
@@ -59,7 +63,12 @@ function parseSeed(): [string, number][] {
 }
 
 /** 从 R 序列计算信号：滚动分位 + 规则回放 */
-function computeSignal(series: [string, number][], cybClose: number, hlClose: number): RStrategySignal | null {
+function computeSignal(
+  series: [string, number][],
+  cybClose: number,
+  hlClose: number,
+  prevCloses?: { cyb?: number; hl?: number }
+): RStrategySignal | null {
   const dates = series.map(x => x[0])
   const rArr = series.map(x => x[1])
   if (dates.length < 260) return null
@@ -121,9 +130,13 @@ function computeSignal(series: [string, number][], cybClose: number, hlClose: nu
   return {
     date: fmtDate(dates[last]),
     r: rArr[last],
+    prevR: last > 0 ? rArr[last - 1] : undefined,
     cybClose,
     hlClose,
+    cybPrevClose: prevCloses?.cyb,
+    hlPrevClose: prevCloses?.hl,
     percentile: isFinite(lastPct) ? lastPct : 0,
+    prevPercentile: last > 0 && isFinite(pctArr[last - 1]) ? pctArr[last - 1] : undefined,
     lessCount,
     windowSize: lastWin.length,
     lowThreshold,
@@ -181,24 +194,38 @@ async function fetchIndexDailyCloses(sym: string): Promise<Map<string, number> |
   } catch { return null }
 }
 
-/** 对齐两个指数的日 K，只返回种子末日之后、今天及之前的 [YYYYMMDD, R] */
-async function fetchMissingTailR(seedLastDate: string, today: string): Promise<[string, number][]> {
-  const [cyb, hl] = await Promise.all([
+/** 对齐两个指数的日 K，返回种子末日之后的 R 增量 + 两个指数的收盘价表（用于昨收兜底） */
+async function fetchTailData(seedLastDate: string, today: string): Promise<{
+  tail: [string, number][]
+  cybCloses: Map<string, number> | null
+  hlCloses: Map<string, number> | null
+}> {
+  const [cybCloses, hlCloses] = await Promise.all([
     fetchIndexDailyCloses('sz399006'),
     fetchIndexDailyCloses('sh000922')
   ])
-  if (!cyb || !hl) return []
+  if (!cybCloses || !hlCloses) return { tail: [], cybCloses, hlCloses }
   const out: [string, number][] = []
-  for (const [day, c] of cyb) {
+  for (const [day, c] of cybCloses) {
     if (day <= seedLastDate || day > today) continue
-    const h = hl.get(day)
+    const h = hlCloses.get(day)
     if (h && h > 0) out.push([day, c / h])
   }
-  return out.sort((a, b) => a[0].localeCompare(b[0]))
+  return { tail: out.sort((a, b) => a[0].localeCompare(b[0])), cybCloses, hlCloses }
 }
 
-/** [WHAT] 用项目已有的 qt.gtimg.cn 实时行情脚本注入，拿创业板指 + 中证红利最新点位 */
-function fetchLatestIndexQuotes(): Promise<{ cyb: number; hl: number; day: string } | null> {
+/** 从日 K 收盘表里取「当前交易日之前最近一个交易日」的收盘价（昨收兜底） */
+function prevCloseFromMap(map: Map<string, number> | null, beforeDay: string): number | undefined {
+  if (!map) return undefined
+  const days = [...map.keys()].filter(d => d < beforeDay).sort()
+  const last = days[days.length - 1]
+  return last ? map.get(last) : undefined
+}
+
+/** [WHAT] 用项目已有的 qt.gtimg.cn 实时行情脚本注入，拿创业板指 + 中证红利最新点位及昨收 */
+function fetchLatestIndexQuotes(): Promise<{
+  cyb: number; hl: number; cybPrev: number; hlPrev: number; day: string
+} | null> {
   return new Promise((resolve) => {
     const scriptId = '__r_strategy_quotes_' + Date.now()
     let done = false
@@ -209,7 +236,7 @@ function fetchLatestIndexQuotes(): Promise<{ cyb: number; hl: number; day: strin
       const s = document.getElementById(scriptId)
       if (s && s.parentNode) s.parentNode.removeChild(s)
     }
-    const finish = (val: { cyb: number; hl: number; day: string } | null) => {
+    const finish = (val: { cyb: number; hl: number; cybPrev: number; hlPrev: number; day: string } | null) => {
       if (done) return
       done = true
       cleanup()
@@ -222,13 +249,14 @@ function fetchLatestIndexQuotes(): Promise<{ cyb: number; hl: number; day: strin
         if (!raw) return null
         const parts = raw.replace(/^.*?"/, '').replace(/";?\s*$/, '').split('~')
         const close = parseFloat(parts[3]) || 0
+        const prevClose = parseFloat(parts[4]) || 0  // 昨收（上一交易日收盘）
         const ts = parts[30] || ''  // 如 20261223161412
-        return close > 0 ? { close, day: ts.slice(0, 8) } : null
+        return close > 0 ? { close, prevClose, day: ts.slice(0, 8) } : null
       }
       const a = parse('v_sz399006')
       const b = parse('v_sh000922')
       if (!a || !b || !a.day || a.day !== b.day) { finish(null); return }
-      finish({ cyb: a.close, hl: b.close, day: a.day })
+      finish({ cyb: a.close, hl: b.close, cybPrev: a.prevClose, hlPrev: b.prevClose, day: a.day })
     }
     const script = document.createElement('script')
     script.id = scriptId
@@ -257,8 +285,9 @@ function readCache(): CachedPayload | null {
     const raw = localStorage.getItem(CACHE_KEY)
     if (!raw) return null
     const obj = JSON.parse(raw)
-    // windowSize 变更（1251→1250）时旧缓存作废；旧格式没有 finalClose 标记一律不可复用
-    if (obj?.signal?.date && isFinite(obj.signal.r) && obj.signal.windowSize === WIN && typeof obj.finalClose === 'boolean') {
+    // windowSize 变更（1251→1250）时旧缓存作废；旧格式缺 finalClose / prevPercentile（箭头数据）时重拉一次
+    if (obj?.signal?.date && isFinite(obj.signal.r) && obj.signal.windowSize === WIN
+      && typeof obj.finalClose === 'boolean' && typeof obj.signal.prevPercentile === 'number') {
       return obj as CachedPayload
     }
   } catch { /* ignore */ }
@@ -281,6 +310,8 @@ export async function fetchRStrategySeries(): Promise<{
   series: [string, number][]
   cybClose: number
   hlClose: number
+  cybPrevClose?: number
+  hlPrevClose?: number
   live: boolean   // 实时行情是否成功（false 表示仅用内置种子末值兜底）
   finalClose: boolean  // 行情是否已收盘定稿（用于缓存复用判定）
 }> {
@@ -293,9 +324,13 @@ export async function fetchRStrategySeries(): Promise<{
   // [WHAT] 每日一次补尾：种子末日早于今天时，补齐中间漏掉的交易日 R（2 个轻量日 K 请求，仅此一次）
   // [WHY] 种子是静态 .ts，运行时只追加当天实时点位；若某天没打开过 App，中间交易日会永久缺失。
   //       这里只拉最近 60 根日 K 按日期对齐补缺口，不拉 5 年历史、不写 localStorage，失败静默回退。
+  let cybCloses: Map<string, number> | null = null
+  let hlCloses: Map<string, number> | null = null
   if (seedLast && seedLast[0] < today && tailBackfillDay !== today && Date.now() - tailLastAttemptAt >= TAIL_RETRY_MS) {
     tailLastAttemptAt = Date.now()
-    const tail = await fetchMissingTailR(seedLast[0], today)
+    const { tail, cybCloses: cm, hlCloses: hm } = await fetchTailData(seedLast[0], today)
+    cybCloses = cm
+    hlCloses = hm
     if (tail.length) {
       const byDate = new Map<string, number>()
       for (const [d, r] of seed) byDate.set(d, r)
@@ -314,10 +349,13 @@ export async function fetchRStrategySeries(): Promise<{
       series = [...series.slice(0, -1), [quote.day, r]]  // 同日：用最新点位刷新末值
     }
   }
+  const beforeDay = quote?.day || today
   return {
     series,
     cybClose: quote?.cyb ?? 2227.33,
     hlClose: quote?.hl ?? 5593.15,
+    cybPrevClose: quote?.cybPrev || prevCloseFromMap(cybCloses, beforeDay),
+    hlPrevClose: quote?.hlPrev || prevCloseFromMap(hlCloses, beforeDay),
     live: !!quote,
     finalClose: quote ? isSettledQuote(quote.day) : false,
   }
@@ -338,8 +376,8 @@ export async function fetchRStrategySignal(forceRefresh = false): Promise<RStrat
     return cached.signal
   }
 
-  const { series, cybClose, hlClose, live, finalClose } = await fetchRStrategySeries()
-  const signal = computeSignal(series, cybClose, hlClose)
+  const { series, cybClose, hlClose, cybPrevClose, hlPrevClose, live, finalClose } = await fetchRStrategySeries()
+  const signal = computeSignal(series, cybClose, hlClose, { cyb: cybPrevClose, hl: hlPrevClose })
   if (signal) {
     // 实时行情失败时不要用它覆盖已有更可信的当日缓存（避免盘中 R 被种子末值回退）
     if (live || !cached) {
